@@ -49,23 +49,28 @@ internal class CacheManager(
         private const val MSG_CLEAR = 2002
         private const val MSG_RELEASE = 2099
 
-        private const val CACHE_POOL_MAX_BYTES: Long = 50L * 1024L * 1024L
         private const val CACHE_POOL_MAX_COUNT: Int = 72
+        private const val MAX_CACHE_BITMAP_WIDTH_PX: Int = 2048
 
         private const val MAX_RELEASE_PER_DRAIN = 24
+
+        private fun computePoolMaxBytes(): Long {
+            val raw = Runtime.getRuntime().maxMemory().coerceAtLeast(0L) / 16L
+            return raw.coerceIn(8L * 1024L * 1024L, 32L * 1024L * 1024L)
+        }
     }
 
-    private val mainHandler = Handler(mainLooper)
+    @Suppress("unused")
+    private val unusedMainLooper = mainLooper
 
     private val thread: HandlerThread =
-        HandlerThread("Danmaku-Cache").apply {
+        HandlerThread("Danmaku-Cache", Process.THREAD_PRIORITY_BACKGROUND).apply {
             start()
-            runCatching { Process.setThreadPriority(threadId, Process.THREAD_PRIORITY_BACKGROUND) }
         }
 
     private val handler: Handler = CacheHandler(thread.looper)
 
-    private val pool = BitmapPool(maxBytes = CACHE_POOL_MAX_BYTES, maxCount = CACHE_POOL_MAX_COUNT)
+    private val pool = BitmapPool(maxBytes = computePoolMaxBytes(), maxCount = CACHE_POOL_MAX_COUNT)
 
     private val queueDepth = AtomicInteger(0)
     private val releaseQueue: ConcurrentLinkedQueue<PendingRelease> = ConcurrentLinkedQueue()
@@ -139,7 +144,6 @@ internal class CacheManager(
             if (bmp.isRecycled) continue
             val pooled = pool.tryPut(bmp)
             if (!pooled) {
-                runCatching { bmp.recycle() }
                 bitmapRecycled.incrementAndGet()
             } else {
                 bitmapPutToPool.incrementAndGet()
@@ -185,14 +189,20 @@ internal class CacheManager(
         val item = req.item
         val style = req.style
 
-        // Skip if already has a matching cache.
+        // Skip if already has a matching cache or was invalidated before execution.
+        if (item.cacheState != blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Rendering) {
+            return
+        }
         val existing = item.cacheBitmap
         if (existing != null && !existing.isRecycled && item.cacheGeneration == style.generation) {
             item.cacheState = blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Rendered
             return
         }
 
-        if (style.textSizePx <= 0f || !style.textSizePx.isFinite()) return
+        if (style.textSizePx <= 0f || !style.textSizePx.isFinite()) {
+            item.cacheState = blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Error
+            return
+        }
 
         val outlinePad = style.outlinePadPx.coerceAtLeast(0f)
         val strokeWidth = style.strokeWidthPx.coerceAtLeast(0f)
@@ -209,13 +219,20 @@ internal class CacheManager(
         val textHeightPx = (fontMetrics.descent - fontMetrics.ascent).coerceAtLeast(1f)
         val boxHeight = ceil(textHeightPx + outlinePad * 2f).toInt().coerceAtLeast(1)
         val boxWidth = ceil(req.textWidthPx.coerceAtLeast(outlinePad * 2f)).toInt().coerceAtLeast(1)
+        if (boxWidth > MAX_CACHE_BITMAP_WIDTH_PX || boxHeight > MAX_CACHE_BITMAP_WIDTH_PX) {
+            item.cacheState = blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Error
+            return
+        }
 
         val bmp =
             pool.acquire(minWidth = boxWidth, minHeight = boxHeight)
                 ?.also { bitmapReused.incrementAndGet() }
                 ?: runCatching { Bitmap.createBitmap(boxWidth, boxHeight, Bitmap.Config.ARGB_8888) }.getOrNull()
                     ?.also { bitmapCreated.incrementAndGet() }
-                ?: return
+                ?: run {
+                    item.cacheState = blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Error
+                    return
+                }
 
         // Always clear when reusing.
         runCatching { bmp.eraseColor(0x00000000) }
@@ -283,18 +300,20 @@ internal class CacheManager(
             }
         }
 
+        if (item.cacheState != blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Rendering) {
+            pool.tryPut(bmp)
+            return
+        }
         val old = item.cacheBitmap
         item.cacheBitmap = bmp
         item.cacheGeneration = style.generation
         item.cacheState = blbl.cat3399.feature.player.danmaku.model.DanmakuCacheState.Rendered
         if (old != null && old != bmp) {
-            enqueueRelease(old, releaseAtFrameId = req.releaseAtFrameId)
+            enqueueRelease(old, releaseAtFrameId = req.releaseAtFrameId + 2)
         }
 
-        // Signal renderer to refresh. Throttle is intentionally handled by UI frame pacing.
-        mainHandler.post {
-            runCatching { onRenderSign() }.onFailure { AppLog.w(TAG, "renderSign failed", it) }
-        }
+        // postInvalidateOnAnimation() is thread-safe; avoid extra per-bitmap mainHandler.post overhead.
+        runCatching { onRenderSign() }.onFailure { AppLog.w(TAG, "renderSign failed", it) }
     }
 
     private fun parseInlineSegments(

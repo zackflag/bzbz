@@ -50,5 +50,17 @@ class DanmakuTimerTest {
         assertTrue(position >= timer.currentPositionMs())
     }
 
+    @Test
+    fun longPauseJumpIsClampedAndReanchoredToRawPosition() {
+        val timer = DanmakuTimer()
+
+        timer.step(ns(0), 10_000L, true, 1f, 0)
+        timer.step(ns(100), 10_100L, true, 1f, 0)
+        // Simulate 60 seconds elapsed while Activity was paused without an explicit pause frame.
+        val stepped = timer.step(ns(60_100), 10_200L, true, 1f, 0)
+
+        assertEquals(10_200L, stepped)
+    }
+
     private fun ns(milliseconds: Long): Long = milliseconds * 1_000_000L + 1L
 }

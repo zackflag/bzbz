@@ -87,10 +87,25 @@ internal class VideoCommentsPanelController(
     }
 
     fun showRoot() {
+        threadFetchJob?.cancel()
+        threadFetchJob = null
+        threadFetchToken++
         views.comments.visibility = View.VISIBLE
         views.thread.visibility = View.GONE
         views.sortRow.visibility = View.VISIBLE
         threadState.clearRoot()
+        when {
+            commentsState.items.isNotEmpty() -> views.hint.visibility = View.GONE
+            commentsFetchJob?.isActive == true -> {
+                views.hint.text = context.getString(R.string.player_comment_loading)
+                views.hint.visibility = View.VISIBLE
+            }
+            commentsState.totalCount == 0 -> {
+                views.hint.text = context.getString(R.string.player_comment_empty)
+                views.hint.visibility = View.VISIBLE
+            }
+            else -> views.hint.visibility = View.GONE
+        }
         (views.comments.adapter as? VideoCommentsAdapter)?.invalidateSizing()
     }
 
@@ -461,10 +476,11 @@ internal class VideoCommentsPanelController(
                         views.hint.visibility = View.GONE
                     }
                 } catch (t: Throwable) {
-                    if (t is CancellationException) return@launch
+                    if (t is CancellationException) throw t
+                    if (token != commentsFetchToken) return@launch
                     AppLog.w(LOG_TAG, "reloadComments failed oid=$oid sort=$commentSort", t)
-                    AppToast.show(context, commentLoadErrorMessage(t))
-                    if (commentsState.items.isEmpty()) {
+                    if (isActive()) AppToast.show(context, commentLoadErrorMessage(t))
+                    if (commentsState.items.isEmpty() && !isThreadVisible()) {
                         views.hint.text = context.getString(R.string.player_comment_load_failed)
                         views.hint.visibility = View.VISIBLE
                     }
@@ -547,9 +563,10 @@ internal class VideoCommentsPanelController(
                         views.hint.visibility = View.GONE
                     }
                 } catch (t: Throwable) {
-                    if (t is CancellationException) return@launch
+                    if (t is CancellationException) throw t
+                    if (token != threadFetchToken || threadState.rootRpid != root) return@launch
                     AppToast.show(context, commentLoadErrorMessage(t))
-                    if (threadState.items.isEmpty()) {
+                    if (threadState.items.isEmpty() && isThreadVisible()) {
                         views.hint.text = context.getString(R.string.player_comment_load_failed)
                         views.hint.visibility = View.VISIBLE
                     }

@@ -28,9 +28,22 @@ internal class VideoCommentsAdapter(
 ) : RecyclerView.Adapter<VideoCommentsAdapter.Vh>() {
     private val items = ArrayList<VideoCommentItem>()
     private val requestedNotePictures = HashSet<Long>()
+    private var attachedRecyclerView: RecyclerView? = null
 
     init {
         setHasStableIds(true)
+    }
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        attachedRecyclerView = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (attachedRecyclerView === recyclerView) {
+            attachedRecyclerView = null
+        }
+        super.onDetachedFromRecyclerView(recyclerView)
     }
 
     fun invalidateSizing() {
@@ -54,6 +67,11 @@ internal class VideoCommentsAdapter(
 
     fun updatePictures(rpid: Long, pictures: List<VideoCommentPicture>) {
         if (pictures.isEmpty()) return
+        val rv = attachedRecyclerView
+        if (rv != null && rv.isComputingLayout) {
+            rv.post { updatePictures(rpid, pictures) }
+            return
+        }
         val idx = items.indexOfFirst { it.rpid == rpid }
         if (idx !in items.indices) return
         val current = items[idx]
@@ -64,7 +82,14 @@ internal class VideoCommentsAdapter(
 
     override fun getItemCount(): Int = items.size
 
-    override fun getItemId(position: Int): Long = items[position].key.hashCode().toLong()
+    override fun getItemId(position: Int): Long {
+        val key = items[position].key
+        var hash = -3750763034362895579L // FNV-1a 64-bit offset basis
+        for (i in 0 until key.length) {
+            hash = (hash xor key[i].code.toLong()) * 1099511628211L
+        }
+        return hash
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Vh {
         val binding =

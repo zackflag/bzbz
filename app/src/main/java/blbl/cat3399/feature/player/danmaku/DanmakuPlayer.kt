@@ -178,7 +178,7 @@ internal class DanmakuPlayer(
         if (!started) return
         started = false
         releaseSemaphoreIfNeeded()
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        actionHandler.post { Choreographer.getInstance().removeFrameCallback(frameCallback) }
     }
 
     fun release() {
@@ -249,7 +249,7 @@ internal class DanmakuPlayer(
             // Freeze danmaku on pause/buffering: no need to keep 60fps update loop running.
             started = false
             releaseSemaphoreIfNeeded()
-            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            actionHandler.post { Choreographer.getInstance().removeFrameCallback(frameCallback) }
         }
 
         val frameId = uiFrameId.incrementAndGet()
@@ -269,10 +269,14 @@ internal class DanmakuPlayer(
         // Drain extra permits so we never accumulate >1.
         drawSemaphore.tryAcquire()
 
-        // Obtain render snapshot first, then release semaphore to allow ActionThread to compute next frame.
+        // Obtain render snapshot and draw before releasing semaphore so ActionThread cannot overwrite
+        // the double-buffered snapshot while MainThread is reading it.
         val snapshot = engineMain.renderSnapshot()
-        releaseSemaphoreIfNeeded()
-        engineMain.draw(canvas, snapshot, config)
+        try {
+            engineMain.draw(canvas, snapshot, config)
+        } finally {
+            releaseSemaphoreIfNeeded()
+        }
     }
 
     private fun postFrameCallback() {
@@ -388,7 +392,6 @@ internal class DanmakuPlayer(
                     Choreographer.getInstance().removeFrameCallback(frameCallback)
                     started = false
                     runCatching { actionThread.quitSafely() }
-                    runCatching { actionThread.join(80L) }
                     engineAction.release()
                     cacheManager.release()
                 }

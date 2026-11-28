@@ -64,7 +64,7 @@ internal class DanmakuTimer {
             return smoothPositionMs.toLong()
         }
 
-        val dtNanos = (nowNanos - lastNanos).coerceAtLeast(0L)
+        val dtNanos = (nowNanos - lastNanos).coerceIn(0L, MAX_STEP_DT_NANOS)
         lastFrameNanos = nowNanos
         lastSeekSerial = seekSerial
 
@@ -92,8 +92,8 @@ internal class DanmakuTimer {
             smoothPositionMs = raw
         }
         if (smoothPositionMs < 0.0) smoothPositionMs = 0.0
-        if (raw - smoothPositionMs >= EXTREME_FORWARD_DRIFT_REANCHOR_THRESHOLD_MS) {
-            // Catch an unreported forward discontinuity, but never pull danmaku backwards.
+        if (abs(raw - smoothPositionMs) >= EXTREME_DRIFT_REANCHOR_THRESHOLD_MS) {
+            // Catch unreported jumps (including large stale smooth drift after backgrounding).
             smoothPositionMs = raw
         }
         lastPlaying = true
@@ -108,6 +108,7 @@ internal class DanmakuTimer {
             ?: 1.0
 
     private companion object {
-        private const val EXTREME_FORWARD_DRIFT_REANCHOR_THRESHOLD_MS = 2_000.0
+        private const val MAX_STEP_DT_NANOS = 100_000_000L
+        private const val EXTREME_DRIFT_REANCHOR_THRESHOLD_MS = 2_000.0
     }
 }

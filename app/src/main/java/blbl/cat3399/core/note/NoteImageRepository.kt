@@ -4,6 +4,7 @@ import androidx.collection.LruCache
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,53 +41,59 @@ object NoteImageRepository {
             return
         }
 
+        val cachedHit: List<NoteImage>?
         synchronized(lock) {
             val cached = cache.get(safe)
             if (cached != null) {
-                onResult(cached)
-                return
-            }
-        }
-
-        // Avoid ConcurrentHashMap.compute(...) here: on Android 5.1, java.util.function.* is missing
-        // and Kotlin's SAM adapter for BiFunction can crash with NoClassDefFoundError.
-        synchronized(lock) {
-            val list = waiters[safe]
-            if (list != null) {
-                list.add(onResult)
+                cachedHit = cached
             } else {
-                waiters[safe] = mutableListOf(onResult)
-            }
-
-            if (inFlight[safe]?.isActive == true) return
-
-            val job =
-                scope.launch {
-                    val images =
-                        runCatching {
-                            withContext(Dispatchers.IO) {
-                                fetchNoteImages(cvid = safe)
-                            }
-                        }.onFailure { t ->
-                            AppLog.w(TAG, "load failed cvid=$safe", t)
-                        }.getOrDefault(emptyList())
-
-                    synchronized(lock) {
-                        cache.put(safe, images)
-                    }
-
-                    val callbacks =
-                        synchronized(lock) {
-                            val out = waiters.remove(safe).orEmpty().toList()
-                            inFlight.remove(safe)
-                            out
-                        }
-                    callbacks.forEach { cb ->
-                        runCatching { cb(images) }
-                    }
+                cachedHit = null
+                val list = waiters[safe]
+                if (list != null) {
+                    list.add(onResult)
+                } else {
+                    waiters[safe] = mutableListOf(onResult)
                 }
 
-            inFlight[safe] = job
+                if (inFlight[safe]?.isActive != true) {
+                    val job =
+                        scope.launch {
+                            var fetchSucceeded = false
+                            val images =
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        fetchNoteImages(cvid = safe)
+                                    }.also { fetchSucceeded = true }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    AppLog.w(TAG, "load failed cvid=$safe", t)
+                                    emptyList()
+                                }
+
+                            if (fetchSucceeded) {
+                                synchronized(lock) {
+                                    cache.put(safe, images)
+                                }
+                            }
+
+                            val callbacks =
+                                synchronized(lock) {
+                                    val out = waiters.remove(safe).orEmpty().toList()
+                                    inFlight.remove(safe)
+                                    out
+                                }
+                            callbacks.forEach { cb ->
+                                runCatching { cb(images) }
+                            }
+                        }
+
+                    inFlight[safe] = job
+                }
+            }
+        }
+        if (cachedHit != null) {
+            onResult(cachedHit)
         }
     }
 

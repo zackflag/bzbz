@@ -186,6 +186,7 @@ internal class DanmakuEngine(
 
     override fun updateConfig(newConfig: DanmakuConfig) {
         synchronized(actionStateLock) {
+            val oldShowHighLikeIcon = config.showHighLikeIcon
             config = newConfig
             val tsPx = sp(newConfig.textSizeSp).coerceAtLeast(1f)
             val newStrokeWidthPx = newConfig.strokeWidthPx.coerceAtLeast(0).toFloat()
@@ -202,12 +203,23 @@ internal class DanmakuEngine(
             actionPaint.textSize = tsPx
             if (actionPaint.typeface != newTypeface) actionPaint.typeface = newTypeface
 
-            val styleChanged = oldTs != tsPx || oldStrokeWidthPx != newStrokeWidthPx || oldTypeface != newTypeface
+            val highLikeChanged = oldShowHighLikeIcon != newConfig.showHighLikeIcon
+            if (highLikeChanged) {
+                for (i in 0 until items.size) {
+                    items[i].inlineSegments = null
+                }
+            }
+
+            val styleChanged =
+                oldTs != tsPx ||
+                    oldStrokeWidthPx != newStrokeWidthPx ||
+                    oldTypeface != newTypeface ||
+                    highLikeChanged
             if (styleChanged) {
                 cacheStyleGeneration++
                 measureGeneration++
                 // Invalidate current caches to avoid mixing styles.
-                val releaseAt = currentUiFrameId + 1
+                val releaseAt = currentUiFrameId + 3
                 val size = active.size
                 for (i in 0 until size) {
                     val a = active[i]
@@ -397,11 +409,18 @@ internal class DanmakuEngine(
         var fallbackDrawn = 0
         for (i in 0 until snapshot.count) {
             val item = snapshot.items[i] ?: continue
+            val kind = snapshot.kind[i] ?: continue
             val x =
-                when (item.kind) {
-                    DanmakuKind.SCROLL -> scrollX(width = width, nowMs = nowMs, startTimeMs = item.startTimeMs, pxPerMs = item.pxPerMs)
-                    DanmakuKind.TOP -> centerX(width = width, contentWidth = item.textWidthPx)
-                    DanmakuKind.BOTTOM -> centerX(width = width, contentWidth = item.textWidthPx)
+                when (kind) {
+                    DanmakuKind.SCROLL ->
+                        scrollX(
+                            width = width,
+                            nowMs = nowMs,
+                            startTimeMs = snapshot.startTimeMs[i],
+                            pxPerMs = snapshot.pxPerMs[i],
+                        )
+                    DanmakuKind.TOP -> centerX(width = width, contentWidth = snapshot.textWidth[i])
+                    DanmakuKind.BOTTOM -> centerX(width = width, contentWidth = snapshot.textWidth[i])
                 }
             val yTop = snapshot.yTop[i]
             val bmp = item.cacheBitmap
@@ -548,7 +567,7 @@ internal class DanmakuEngine(
 
     private fun clearActives() {
         if (active.isEmpty()) return
-        val releaseAt = currentUiFrameId + 1
+        val releaseAt = currentUiFrameId + 3
         for (i in active.size - 1 downTo 0) {
             val a = active.removeAt(i)
             releaseItemCache(a, releaseAtFrameId = releaseAt)
@@ -583,6 +602,9 @@ internal class DanmakuEngine(
         var count = 0
         for (item in active) {
             out.items[count] = item
+            out.kind[count] = item.kind
+            out.startTimeMs[count] = item.startTimeMs
+            out.pxPerMs[count] = item.pxPerMs
             out.yTop[count] = item.layoutTopPx
             out.textWidth[count] = item.textWidthPx
             count++
@@ -645,7 +667,7 @@ internal class DanmakuEngine(
         if (active.isEmpty()) return
         val size = active.size
         var write = 0
-        val releaseAt = currentUiFrameId + 1
+        val releaseAt = currentUiFrameId + 3
         for (read in 0 until size) {
             val a = active[read]
             val keep = !isExpired(a, width = width, nowMs = nowMs)
@@ -933,7 +955,7 @@ internal class DanmakuEngine(
                 showHighLikeIcon = cfg.showHighLikeIcon,
                 generation = cacheStyleGeneration,
             )
-        val releaseAtFrameId = currentUiFrameId + 1
+        val releaseAtFrameId = currentUiFrameId + 3
         val scanCount = min(active.size, MAX_CACHE_SCAN_PER_FRAME)
         var requested = 0
         for (offset in 0 until scanCount) {
@@ -1244,7 +1266,7 @@ internal class DanmakuEngine(
                 }
                 is DanmakuInlineSegment.Emote -> {
                     val bmp = EmoteBitmapLoader.getCached(seg.url)
-                    if (bmp != null) {
+                    if (bmp != null && !bmp.isRecycled) {
                         emoteTmpRectF.set(cursorX, emoteTop, cursorX + emoteSizePx, emoteTop + emoteSizePx)
                         canvas.drawBitmap(bmp, null, emoteTmpRectF, emotePaint)
                     } else {

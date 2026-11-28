@@ -4,6 +4,7 @@ import android.content.Context
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,12 +44,10 @@ object ReplyEmotePanelRepository {
     @Volatile
     private var emoteMap: Map<String, String> = emptyMap()
 
-    @Volatile
-    private var version: Int = 0
+    private val version = AtomicInteger(0)
 
     fun warmup(context: Context) {
         init(context)
-        maybeRefresh(context)
     }
 
     fun init(context: Context) {
@@ -64,7 +63,7 @@ object ReplyEmotePanelRepository {
         }
     }
 
-    fun version(): Int = version
+    fun version(): Int = version.get()
 
     fun urlForToken(token: String): String? = emoteMap[token]
 
@@ -73,14 +72,15 @@ object ReplyEmotePanelRepository {
         val needRefresh = emoteMap.isEmpty() || nowSec - fetchedAtSec >= TTL_SEC
         if (!needRefresh) return
 
-        val active = refreshJob
-        if (active != null && active.isActive) return
-
         val appContext = context.applicationContext
-        refreshJob =
-            scope.launch {
-                refreshFromNetwork(appContext)
-            }
+        synchronized(lock) {
+            val active = refreshJob
+            if (active != null && active.isActive) return
+            refreshJob =
+                scope.launch {
+                    refreshFromNetwork(appContext)
+                }
+        }
     }
 
     private fun cacheFile(context: Context): File {
@@ -114,7 +114,7 @@ object ReplyEmotePanelRepository {
             if (out.isNotEmpty()) {
                 fetchedAtSec = ts
                 emoteMap = out
-                version++
+                version.incrementAndGet()
                 AppLog.i(TAG, "loadFromDisk size=${out.size} fetchedAtSec=$ts")
             }
         }.onFailure { t ->
@@ -163,7 +163,7 @@ object ReplyEmotePanelRepository {
         val nowSec = System.currentTimeMillis() / 1000
         fetchedAtSec = nowSec
         emoteMap = out
-        version++
+        version.incrementAndGet()
         AppLog.i(TAG, "refresh ok size=${out.size} fetchedAtSec=$nowSec")
 
         persistToDisk(context, nowSec, out)
@@ -171,6 +171,7 @@ object ReplyEmotePanelRepository {
 
     private fun persistToDisk(context: Context, fetchedAtSec: Long, map: Map<String, String>) {
         val file = cacheFile(context)
+        val tmp = File(file.parentFile ?: context.filesDir, "${file.name}.tmp")
         runCatching {
             val mapObj = JSONObject()
             for ((k, v) in map) mapObj.put(k, v)
@@ -178,8 +179,14 @@ object ReplyEmotePanelRepository {
                 JSONObject()
                     .put("fetched_at_sec", fetchedAtSec)
                     .put("map", mapObj)
-            file.writeText(root.toString(), Charsets.UTF_8)
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                file.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
         }.onFailure { t ->
+            runCatching { tmp.delete() }
             AppLog.w(TAG, "persist failed file=${file.absolutePath}", t)
         }
     }
@@ -189,4 +196,3 @@ object ReplyEmotePanelRepository {
         return text.first() == '[' && text.last() == ']'
     }
 }
-

@@ -6,6 +6,7 @@ import androidx.collection.LruCache
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +33,7 @@ object EmoteBitmapLoader {
         val normalized = normalizeImageUrl(url) ?: return null
         if (normalized.isBlank()) return null
         synchronized(lock) {
-            return cache.get(normalized)
+            return cache.get(normalized)?.takeIf { !it.isRecycled }
         }
     }
 
@@ -48,56 +49,58 @@ object EmoteBitmapLoader {
             return
         }
 
+        // Single lock acquisition covers both cache check and waiter registration (no TOCTOU),
+        // and invokes callbacks outside the lock.
+        val cachedHit: Bitmap?
         synchronized(lock) {
-            val cached = cache.get(normalized)
+            val cached = cache.get(normalized)?.takeIf { !it.isRecycled }
             if (cached != null) {
-                onResult(cached)
-                return
-            }
-        }
-
-        // Deduplicate in-flight requests and fan-out results to all waiters.
-        //
-        // Avoid ConcurrentHashMap.compute(...) here: on Android 5.1, java.util.function.* is missing
-        // and Kotlin's SAM adapter for BiFunction can crash with NoClassDefFoundError.
-        synchronized(lock) {
-            val list = waiters[normalized]
-            if (list != null) {
-                list.add(onResult)
+                cachedHit = cached
             } else {
-                waiters[normalized] = mutableListOf(onResult)
-            }
-
-            if (inFlight[normalized]?.isActive == true) return
-
-            val job =
-                scope.launch {
-                    val bmp =
-                        runCatching {
-                            val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(normalized) }
-                            withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-                        }.onFailure { t ->
-                            AppLog.w(TAG, "load failed url=$normalized", t)
-                        }.getOrNull()
-
-                    if (bmp != null) {
-                        synchronized(lock) {
-                            cache.put(normalized, bmp)
-                        }
-                    }
-
-                    val callbacks =
-                        synchronized(lock) {
-                            val out = waiters.remove(normalized).orEmpty().toList()
-                            inFlight.remove(normalized)
-                            out
-                        }
-                    callbacks.forEach { cb ->
-                        runCatching { cb(bmp) }
-                    }
+                cachedHit = null
+                val list = waiters[normalized]
+                if (list != null) {
+                    list.add(onResult)
+                } else {
+                    waiters[normalized] = mutableListOf(onResult)
                 }
 
-            inFlight[normalized] = job
+                if (inFlight[normalized]?.isActive != true) {
+                    val job =
+                        scope.launch {
+                            val bmp =
+                                try {
+                                    val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(normalized) }
+                                    withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    AppLog.w(TAG, "load failed url=$normalized", t)
+                                    null
+                                }
+
+                            if (bmp != null) {
+                                synchronized(lock) {
+                                    cache.put(normalized, bmp)
+                                }
+                            }
+
+                            val callbacks =
+                                synchronized(lock) {
+                                    val out = waiters.remove(normalized).orEmpty().toList()
+                                    inFlight.remove(normalized)
+                                    out
+                                }
+                            callbacks.forEach { cb ->
+                                runCatching { cb(bmp) }
+                            }
+                        }
+                    inFlight[normalized] = job
+                }
+            }
+        }
+        if (cachedHit != null) {
+            onResult(cachedHit)
         }
     }
 
@@ -120,8 +123,7 @@ object EmoteBitmapLoader {
     }
 
     private fun maxCacheBytes(): Int {
-        val maxMemory = Runtime.getRuntime().maxMemory().toInt()
-        // Keep this smaller than ImageLoader's cache; emotes are numerous.
-        return (maxMemory / 32).coerceAtLeast(2 * 1024 * 1024)
+        val raw = Runtime.getRuntime().maxMemory().coerceAtLeast(0L) / 32L
+        return raw.coerceIn(2L * 1024L * 1024L, 16L * 1024L * 1024L).toInt()
     }
 }
