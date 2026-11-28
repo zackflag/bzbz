@@ -34,7 +34,10 @@ object DocumentExporter {
         val safeFileName = sanitizeFileName(fileName)
         if (safeFileName.isBlank()) throw IOException("导出文件名无效")
 
-        val output = appContext.contentResolver.openOutputStream(uri, "w") ?: throw IOException("无法写入导出文件")
+        val output =
+            runCatching { appContext.contentResolver.openOutputStream(uri, "wt") }
+                .getOrElse { appContext.contentResolver.openOutputStream(uri, "w") }
+                ?: throw IOException("无法写入导出文件")
         val value = writeAndClose(output, writeTo)
 
         val resolvedName =
@@ -63,7 +66,13 @@ object DocumentExporter {
         }
 
         val outFile = createLocalFile(dir = exportDir, baseName = safeFileName)
-        val value = writeAndClose(FileOutputStream(outFile), writeTo)
+        val value =
+            try {
+                writeAndClose(FileOutputStream(outFile), writeTo)
+            } catch (t: Throwable) {
+                runCatching { outFile.delete() }
+                throw t
+            }
 
         return LocalExportResult(fileName = outFile.name, file = outFile, value = value)
     }
@@ -114,11 +123,12 @@ object DocumentExporter {
         return "${prefix}_$attempt$suffix"
     }
 
-    private fun sanitizeFileName(name: String): String {
+    internal fun sanitizeFileName(name: String): String {
         val trimmed = name.trim()
         if (trimmed.isBlank()) return ""
-        val noSeparators = trimmed.replace(Regex("[\\\\/\\r\\n\\t]"), "_")
-        return noSeparators.take(96)
+        val cleaned = trimmed.replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t\\u0000-\\u001F]"), "_").trim()
+        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return ""
+        return cleaned.take(96)
     }
 
     private fun resolveDisplayName(

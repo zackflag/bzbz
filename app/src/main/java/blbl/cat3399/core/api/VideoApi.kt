@@ -46,6 +46,10 @@ internal object VideoApi {
     @Volatile
     private var dmFilterUserCache: DmFilterUserCache? = null
 
+    fun clearDmFilterUserCache() {
+        dmFilterUserCache = null
+    }
+
     internal interface JsonObj {
         fun optString(name: String, fallback: String): String
 

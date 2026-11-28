@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import androidx.lifecycle.lifecycleScope
 import blbl.cat3399.R
+import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.AppSigner
@@ -19,6 +20,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -31,6 +33,7 @@ import kotlin.math.min
 
 class QrLoginActivity : BaseActivity() {
     private lateinit var binding: ActivityQrLoginBinding
+    private var startFlowJob: Job? = null
     private var pollJob: Job? = null
     private val tvLoginLocalId = "0"
     private val tvLoginPlatform = "android"
@@ -109,52 +112,65 @@ class QrLoginActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        startFlowJob?.cancel()
         pollJob?.cancel()
         super.onDestroy()
     }
 
     private fun startFlow() {
+        startFlowJob?.cancel()
         pollJob?.cancel()
         binding.tvStatus.text = "正在获取二维码…"
-        lifecycleScope.launch {
-            try {
-                WebCookieMaintainer.ensureWebFingerprintCookies()
-                val genParams =
-                    AppSigner.signQuery(
-                        mapOf(
-                            "local_id" to tvLoginLocalId,
-                            "platform" to tvLoginPlatform,
-                            "mobi_app" to tvLoginMobiApp,
-                        ),
-                    )
-                val genUrl =
-                    BiliClient.withQuery(
-                        "https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code",
-                        genParams,
-                    )
-                val genRaw =
-                    BiliClient.requestString(
-                        genUrl,
-                        method = "POST",
-                        headers = tvHeaders(),
-                    )
-                val gen = withContext(Dispatchers.Default) { JSONObject(genRaw) }
-                val data = gen.optJSONObject("data") ?: JSONObject()
-                val url = data.optString("url", "")
-                val authCode = data.optString("auth_code", "").trim()
-                AppLog.i("QrLogin", "tv generate ok auth=${authCode.take(6)}")
-                val qrSizePx = targetQrSizePx()
-                binding.tvDebug.text = "auth=${authCode.take(6)} size=$qrSizePx"
-                val bmp = withContext(Dispatchers.Default) { makeQr(url, qrSizePx) }
-                binding.ivQr.setImageBitmap(bmp)
-                binding.tvStatus.text = "请使用哔哩哔哩 App 扫码并确认登录"
-                pollJob = poll(authCode)
-            } catch (t: Throwable) {
-                AppLog.e("QrLogin", "generate failed", t)
-                binding.tvStatus.text = "获取二维码失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}"
-                binding.tvDebug.text = "gen err=${t.javaClass.simpleName}"
+        startFlowJob =
+            lifecycleScope.launch {
+                try {
+                    WebCookieMaintainer.ensureWebFingerprintCookies()
+                    val genParams =
+                        AppSigner.signQuery(
+                            mapOf(
+                                "local_id" to tvLoginLocalId,
+                                "platform" to tvLoginPlatform,
+                                "mobi_app" to tvLoginMobiApp,
+                            ),
+                        )
+                    val genUrl =
+                        BiliClient.withQuery(
+                            "https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code",
+                            genParams,
+                        )
+                    val genRaw =
+                        BiliClient.requestString(
+                            genUrl,
+                            method = "POST",
+                            headers = tvHeaders(),
+                            noCookies = true,
+                        )
+                    val gen = withContext(Dispatchers.Default) { JSONObject(genRaw) }
+                    val genCode = gen.optInt("code", -1)
+                    val genMsg = gen.optString("message", gen.optString("msg", "")).trim()
+                    if (genCode != 0) {
+                        error(if (genMsg.isNotBlank()) "获取二维码失败($genCode): $genMsg" else "获取二维码失败($genCode)")
+                    }
+                    val data = gen.optJSONObject("data") ?: JSONObject()
+                    val url = data.optString("url", "").trim()
+                    val authCode = data.optString("auth_code", "").trim()
+                    if (url.isBlank() || authCode.isBlank()) {
+                        error("二维码响应缺少 url 或 auth_code")
+                    }
+                    AppLog.i("QrLogin", "tv generate ok auth=${authCode.take(6)}")
+                    val qrSizePx = targetQrSizePx()
+                    binding.tvDebug.text = "auth=${authCode.take(6)} size=$qrSizePx"
+                    val bmp = withContext(Dispatchers.Default) { makeQr(url, qrSizePx) }
+                    binding.ivQr.setImageBitmap(bmp)
+                    binding.tvStatus.text = "请使用哔哩哔哩 App 扫码并确认登录"
+                    pollJob = poll(authCode)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    AppLog.e("QrLogin", "generate failed", t)
+                    binding.tvStatus.text = "获取二维码失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}"
+                    binding.tvDebug.text = "gen err=${t.javaClass.simpleName}"
+                }
             }
-        }
     }
 
     private fun targetQrSizePx(): Int {
@@ -180,7 +196,7 @@ class QrLoginActivity : BaseActivity() {
                             ),
                         )
                     val pollUrl = BiliClient.withQuery(pollBase, pollParams)
-                    val raw = BiliClient.requestString(pollUrl, method = "POST", headers = tvHeaders())
+                    val raw = BiliClient.requestString(pollUrl, method = "POST", headers = tvHeaders(), noCookies = true)
                     val json = withContext(Dispatchers.Default) { JSONObject(raw) }
                     val data = json.optJSONObject("data") ?: JSONObject()
                     val code = json.optInt("code", -1)
@@ -199,6 +215,19 @@ class QrLoginActivity : BaseActivity() {
                         }
 
                         0 -> {
+                            // Snapshot current active session before clearing transient auth state for the new login.
+                            BiliClient.accounts.saveCurrentSessionAsActive(
+                                appPrefs = BiliClient.prefs,
+                                cookies = BiliClient.cookies,
+                            )
+                            BiliClient.cookies.clearSessionCookiesKeepNames(setOf("buvid3", "buvid4", "b_nut"))
+                            BiliClient.prefs.webRefreshToken = null
+                            BiliClient.prefs.appAuthSession = null
+                            BiliClient.prefs.webCookieRefreshCheckedEpochDay = -1L
+                            BiliClient.prefs.biliTicketCheckedEpochDay = -1L
+                            BiliClient.prefs.gaiaVgateVVoucher = null
+                            BiliClient.prefs.gaiaVgateVVoucherSavedAtMs = -1L
+
                             val tokenInfo = data.optJSONObject("token_info") ?: data
                             val accessToken = tokenInfo.optString("access_token", "").trim()
                             val refreshToken = tokenInfo.optString("refresh_token", "").trim()
@@ -217,8 +246,6 @@ class QrLoginActivity : BaseActivity() {
                                         "app auth saved mid=${session.mid ?: 0L} expiresAt=${session.expiresAtMs ?: 0L}",
                                     )
                                 } ?: AppLog.w("QrLogin", "tv login response missing app access token")
-                            // PiliPlus-style login does not rely on web cookie refresh_token.
-                            BiliClient.prefs.webRefreshToken = null
 
                             val cookieInfo = data.optJSONObject("cookie_info") ?: JSONObject()
                             val cookies = cookieInfo.optJSONArray("cookies")
@@ -244,6 +271,7 @@ class QrLoginActivity : BaseActivity() {
                                 }
                                 if (out.isNotEmpty()) BiliClient.cookies.upsertAll(out)
                             }
+                            BiliApi.clearAccountCaches()
                             WebCookieMaintainer.ensureBuvidActiveOncePerDay()
                             BiliClient.accounts.saveCurrentSessionAsActive(
                                 appPrefs = BiliClient.prefs,
@@ -260,6 +288,7 @@ class QrLoginActivity : BaseActivity() {
                         else -> binding.tvStatus.text = "状态：$code $msg"
                     }
                 } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
                     AppLog.w("QrLogin", "poll failed", t)
                     binding.tvStatus.text = "轮询失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}"
                     binding.tvDebug.text = "poll err=${t.javaClass.simpleName}"

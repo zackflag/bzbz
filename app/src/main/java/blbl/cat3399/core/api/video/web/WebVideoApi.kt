@@ -223,10 +223,10 @@ internal class WebVideoApi(
         transport.cookieValue("x-bili-gaia-vtoken")?.trim()?.takeIf { it.isNotBlank() }?.let {
             params["gaia_vtoken"] = it
         }
-        val keys = transport.ensureWbiKeys()
         var fallback = "none"
         val json =
             try {
+                val keys = transport.ensureWbiKeys()
                 requestPlayerInfoWbi(params = params, keys = keys)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t

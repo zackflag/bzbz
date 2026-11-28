@@ -5,6 +5,7 @@ import blbl.cat3399.core.model.LiveRoomCard
 import blbl.cat3399.core.model.LiveSuperChat
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.WebCookieMaintainer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -68,7 +69,10 @@ internal object LiveApi {
     suspend fun liveRecommend(page: Int = 1): List<LiveRoomCard> {
         // This endpoint is public; keep params minimal to avoid extra risk controls.
         val p = page.coerceAtLeast(1)
-        val listFromIndex = runCatching { liveRecommendFromIndex(page = p) }.getOrNull()
+        val listFromIndex =
+            runCatching { liveRecommendFromIndex(page = p) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
         if (!listFromIndex.isNullOrEmpty()) return listFromIndex
         return liveRecommendFromWebMain(page = p)
     }

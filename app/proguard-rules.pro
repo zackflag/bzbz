@@ -17,6 +17,14 @@
 -keep class **Grpc { *; }
 -keep class **Grpc$* { *; }
 
+# Keep gRPC OkHttp transport / resolver / load-balancer providers for R8 release builds.
+-keep class io.grpc.okhttp.OkHttpChannelProvider { *; }
+-keep class io.grpc.internal.DnsNameResolverProvider { *; }
+-keep class io.grpc.internal.PickFirstLoadBalancerProvider { *; }
+-keep class * extends io.grpc.ManagedChannelProvider { public <init>(); }
+-keep class * extends io.grpc.NameResolverProvider { public <init>(); }
+-keep class * extends io.grpc.LoadBalancerProvider { public <init>(); }
+
 # Keep IjkPlayer Java API names (JNI depends on stable class/method/field names).
 # Without this, release (R8) obfuscation can make `libijkplayer.so` fail to bind and crash on startup.
 -keep class tv.danmaku.ijk.** { *; }

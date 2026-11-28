@@ -12,6 +12,7 @@ import bilibili.metadata.network.NetworkType
 import bilibili.pgc.gateway.player.v2.PlayURLGrpc
 import bilibili.pgc.gateway.player.v2.PlayViewReply
 import bilibili.pgc.gateway.player.v2.PlayViewReq
+import blbl.cat3399.core.api.BiliApiException
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.BiliAppAuthSession
 import common.ErrorProto
@@ -76,10 +77,18 @@ internal object BiliClientAppVideoGrpcTransport : AppVideoGrpcTransport {
         return ManagedChannelBuilder
             .forAddress(GRPC_HOST, GRPC_PORT)
             .useTransportSecurity()
+            .idleTimeout(5, TimeUnit.MINUTES)
             .executor(Dispatchers.IO.asExecutor())
             .intercept(AppGrpcMetadataInterceptor(session = session, buvid = buvid))
             .build()
             .also { cachedChannel = it }
+    }
+
+    @Synchronized
+    fun shutdownChannel() {
+        cachedChannel?.shutdownNow()
+        cachedChannel = null
+        cachedIdentity = ""
     }
 
     private fun requireAppSession(): BiliAppAuthSession =
@@ -105,12 +114,24 @@ internal object BiliClientAppVideoGrpcTransport : AppVideoGrpcTransport {
         runCatching {
             val status = bilibili.rpc.Status.parseFrom(details)
             val message = status.message.trim().takeIf { it.isNotBlank() }
-            if (message != null) return IllegalStateException(message, t)
+            if (message != null || status.code != 0) {
+                return BiliApiException(
+                    apiCode = status.code,
+                    apiMessage = message ?: "grpc_error_${status.code}",
+                    cause = t,
+                )
+            }
         }
         runCatching {
             val status = ErrorProto.parseFrom(details)
             val message = status.message.trim().takeIf { it.isNotBlank() }
-            if (message != null) return IllegalStateException(message, t)
+            if (message != null || status.code != 0) {
+                return BiliApiException(
+                    apiCode = status.code,
+                    apiMessage = message ?: "grpc_error_${status.code}",
+                    cause = t,
+                )
+            }
         }
         return t
     }
@@ -120,7 +141,7 @@ internal object BiliClientAppVideoGrpcTransport : AppVideoGrpcTransport {
     private const val GRPC_DEADLINE_SECONDS = 20L
 }
 
-private class AppGrpcMetadataInterceptor(
+internal class AppGrpcMetadataInterceptor(
     private val session: BiliAppAuthSession,
     private val buvid: String,
 ) : ClientInterceptor {
@@ -147,7 +168,7 @@ private class AppGrpcMetadataInterceptor(
                     buildDevice(buvid = buvid).toByteArray(),
                 )
                 headers.put(
-                    GrpcMetadata.Key.of("x-bili-local-bin", GrpcMetadata.BINARY_BYTE_MARSHALLER),
+                    GrpcMetadata.Key.of("x-bili-locale-bin", GrpcMetadata.BINARY_BYTE_MARSHALLER),
                     Locale.newBuilder().setTimezone(APP_TIMEZONE).build().toByteArray(),
                 )
                 headers.put(

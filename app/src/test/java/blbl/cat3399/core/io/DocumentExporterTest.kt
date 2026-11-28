@@ -70,6 +70,14 @@ class DocumentExporterTest {
         assertEquals(1, output.closeCount)
     }
 
+    @Test
+    fun sanitizeFileNameRejectsDotSegmentsAndReplacesFatIllegalChars() {
+        assertEquals("", DocumentExporter.sanitizeFileName("."))
+        assertEquals("", DocumentExporter.sanitizeFileName(".."))
+        assertEquals("", DocumentExporter.sanitizeFileName("   "))
+        assertEquals("a_b_c_d_e_f_g_h_i.log", DocumentExporter.sanitizeFileName("a\\b/c:d*e?f\"g<h>i.log"))
+    }
+
     private class StrictOutput(private val flushFailure: IOException? = null) : OutputStream() {
         val bytes = ByteArrayOutputStream()
         var closed = false

@@ -4,6 +4,7 @@ import blbl.cat3399.BuildConfig
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.AppPrefs
+import kotlinx.coroutines.CancellationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -190,6 +191,7 @@ object SponsorBlockApi {
                 ).also { logSubmitResult(safeBvid, cid, it) }
             },
             onFailure = { t ->
+                if (t is CancellationException) throw t
                 SubmitResult(
                     state = SubmitState.ERROR,
                     detail = "${t.javaClass.simpleName}:${t.message.orEmpty()} base=$baseUrl",
@@ -200,29 +202,7 @@ object SponsorBlockApi {
 
     private suspend fun querySkipSegments(bvid: String, cid: Long?, forceRefresh: Boolean): FetchResult {
         val primaryBaseUrl = BiliClient.prefs.playerAutoSkipServerBaseUrl
-        val primary = querySkipSegmentsOnce(baseUrl = primaryBaseUrl, bvid = bvid, cid = cid, forceRefresh = forceRefresh)
-        if (!primary.isNetworkFailure || primaryBaseUrl == AppPrefs.FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL) {
-            return primary.result
-        }
-
-        AppLog.w(
-            TAG,
-            "skipSegments primary network failure, retry fallback base=${AppPrefs.FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL} " +
-                "bvid=$bvid ${requestScopeLabel(cid)} detail=${primary.result.detail.orEmpty()}",
-        )
-        val fallback =
-            querySkipSegmentsOnce(
-                baseUrl = AppPrefs.FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL,
-                bvid = bvid,
-                cid = cid,
-                forceRefresh = forceRefresh,
-            )
-        if (fallback.isNetworkFailure) {
-            val primaryDetail = primary.result.detail ?: "primary_network_error"
-            val fallbackDetail = fallback.result.detail ?: "fallback_network_error"
-            return FetchResult(state = FetchState.ERROR, detail = "primary=$primaryDetail; retry=$fallbackDetail")
-        }
-        return fallback.result.annotate("retry_fallback_ip")
+        return querySkipSegmentsOnce(baseUrl = primaryBaseUrl, bvid = bvid, cid = cid, forceRefresh = forceRefresh).result
     }
 
     private suspend fun querySkipSegmentsOnce(baseUrl: String, bvid: String, cid: Long?, forceRefresh: Boolean): RequestAttempt {
@@ -274,6 +254,7 @@ object SponsorBlockApi {
                 )
             },
             onFailure = { t ->
+                if (t is CancellationException) throw t
                 RequestAttempt(
                     result =
                         FetchResult(

@@ -225,8 +225,10 @@ internal interface VideoSourceApi : BiliApiSourceProvider {
 internal class VideoApiSources(
     providers: List<VideoSourceApi>,
     preferredSource: () -> BiliApiSource,
+    private val hasAppAuthSession: () -> Boolean = { runCatching { BiliClient.prefs.appAuthSession != null }.getOrDefault(false) },
 ) {
     private val selector = ApiSourceSelector(providers = providers, preferredSource = preferredSource)
+    private val allProviders = providers.toList()
 
     suspend fun detail(request: VideoDetailRequest): VideoDetail =
         selector.providerFor(BiliApiCapability.VIDEO_DETAIL).detail(request)
@@ -249,8 +251,27 @@ internal class VideoApiSources(
     suspend fun archiveRelated(request: ArchiveRelatedRequest): ArchiveRelatedPage =
         selector.providerFor(BiliApiCapability.VIDEO_ARCHIVE_RELATED).archiveRelated(request)
 
-    suspend fun playUrl(request: VideoPlayRequest): VideoPlayStream =
-        selector.providerFor(request.capability).playUrl(request)
+    suspend fun playUrl(request: VideoPlayRequest): VideoPlayStream {
+        val provider = selector.providerFor(request.capability)
+        if (provider.source == BiliApiSource.APP && (request.tryLook || !hasAppAuthSession())) {
+            val webProvider = allProviders.firstOrNull { it.source == BiliApiSource.WEB && it.supports(request.capability) }
+            if (webProvider != null) {
+                return webProvider.playUrl(request)
+            }
+        }
+        return try {
+            provider.playUrl(request)
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            if (provider.source == BiliApiSource.APP) {
+                val webProvider = allProviders.firstOrNull { it.source == BiliApiSource.WEB && it.supports(request.capability) }
+                if (webProvider != null) {
+                    return webProvider.playUrl(request)
+                }
+            }
+            throw t
+        }
+    }
 
     suspend fun playerInfo(request: VideoPlayerInfoRequest): VideoPlayerInfo =
         selector.providerFor(BiliApiCapability.VIDEO_PLAYER_INFO).playerInfo(request)

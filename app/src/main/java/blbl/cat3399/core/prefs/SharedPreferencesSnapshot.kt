@@ -30,6 +30,10 @@ internal object SharedPreferencesSnapshot {
         return root
     }
 
+    fun validate(root: JSONObject) {
+        decode(root)
+    }
+
     fun replaceAll(
         prefs: SharedPreferences,
         root: JSONObject,

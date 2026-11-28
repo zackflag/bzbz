@@ -75,7 +75,9 @@ internal class AppVideoApi(
     }
 
     private suspend fun requestUgcPlayStream(request: VideoPlayRequest): VideoPlayStream {
-        val aid = request.aid?.takeIf { it > 0L } ?: error("aid required")
+        val aid = request.aid?.takeIf { it > 0L }
+        val bvid = request.bvid?.trim()?.takeIf { it.isNotBlank() }
+        if (aid == null && bvid == null) error("aid or bvid required")
         val cid = request.cid?.takeIf { it > 0L } ?: error("cid required")
         val req =
             PlayViewUniteReq
@@ -83,7 +85,7 @@ internal class AppVideoApi(
                 .setVod(
                     VideoVod
                         .newBuilder()
-                        .setAid(aid)
+                        .apply { if (aid != null) setAid(aid) }
                         .setCid(cid)
                         .setQn(GRPC_QN_ALL)
                         .setFnver(0)
@@ -95,7 +97,7 @@ internal class AppVideoApi(
                         .setVoiceBalance(1)
                         .build(),
                 )
-                .apply { request.bvid?.trim()?.takeIf { it.isNotBlank() }?.let(::setBvid) }
+                .apply { bvid?.let(::setBvid) }
                 .build()
         return mapper.parseUgcPlayStream(reply = grpcTransport.playUgc(req), request = request)
     }
@@ -113,7 +115,7 @@ internal class AppVideoApi(
                         .setFnver(0)
                         .setFnval(request.fnval)
                         .setFourk(true)
-                        .setForceHost(FORCE_HOST_DEFAULT)
+                        .setForceHost(FORCE_HOST_HTTPS)
                         .setDownload(0)
                         .setPreferCodecType(codecType)
                         .apply { request.cid?.takeIf { it > 0L }?.let(::setCid) }

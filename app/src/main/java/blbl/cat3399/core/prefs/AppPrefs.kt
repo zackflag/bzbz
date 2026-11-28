@@ -128,14 +128,6 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_DYNAMIC_FOLLOWING_RECENT_UPDATE_DOT_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_DYNAMIC_FOLLOWING_RECENT_UPDATE_DOT_ENABLED, value).apply()
 
-    var autoUpdateCheckEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_UPDATE_CHECK_ENABLED, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_UPDATE_CHECK_ENABLED, value).apply()
-
-    var autoUpdateIgnoredVersionName: String?
-        get() = prefs.getString(KEY_AUTO_UPDATE_IGNORED_VERSION_NAME, null)?.trim()?.takeIf { it.isNotBlank() }
-        set(value) = prefs.edit().putString(KEY_AUTO_UPDATE_IGNORED_VERSION_NAME, value?.trim()).apply()
-
     var userAgent: String
         get() = prefs.getString(KEY_UA, DEFAULT_UA) ?: DEFAULT_UA
         set(value) = prefs.edit().putString(KEY_UA, value).apply()
@@ -149,7 +141,11 @@ class AppPrefs(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_IPV4_ONLY_ENABLED, value).apply()
 
     var deviceBuvid: String
-        get() = prefs.getString(KEY_DEVICE_BUVID, null) ?: generateBuvid().also { prefs.edit().putString(KEY_DEVICE_BUVID, it).apply() }
+        get() =
+            prefs.getString(KEY_DEVICE_BUVID, null)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: generateBuvid().also { prefs.edit().putString(KEY_DEVICE_BUVID, it).apply() }
         set(value) = prefs.edit().putString(KEY_DEVICE_BUVID, value.trim()).apply()
 
     /**
@@ -905,7 +901,7 @@ class AppPrefs(context: Context) {
     fun exportConfigSnapshotJson(): JSONObject =
         SharedPreferencesSnapshot.encode(
             prefs = prefs,
-            excludeKeys = CREDENTIAL_KEYS,
+            excludeKeys = CONFIG_EXCLUDED_KEYS,
         )
 
     fun exportDiagnosticsSnapshotJson(): JSONObject =
@@ -924,7 +920,7 @@ class AppPrefs(context: Context) {
         SharedPreferencesSnapshot.replaceAll(
             prefs = prefs,
             root = root,
-            excludeKeys = CREDENTIAL_KEYS,
+            excludeKeys = CONFIG_EXCLUDED_KEYS,
         )
 
     fun replaceCredentialsFromSnapshotJson(root: JSONObject) =
@@ -1071,8 +1067,6 @@ class AppPrefs(context: Context) {
         private const val KEY_MAIN_MY_VISIBLE_TABS = "main_my_visible_tabs"
         private const val KEY_FOLLOWING_LIST_ORDER = "following_list_order"
         private const val KEY_DYNAMIC_FOLLOWING_RECENT_UPDATE_DOT_ENABLED = "dynamic_following_recent_update_dot_enabled"
-        private const val KEY_AUTO_UPDATE_CHECK_ENABLED = "auto_update_check_enabled"
-        private const val KEY_AUTO_UPDATE_IGNORED_VERSION_NAME = "auto_update_ignored_version_name"
         private const val KEY_IMAGE_QUALITY = "image_quality"
         private const val KEY_DANMAKU_ENABLED = "danmaku_enabled"
         private const val KEY_DANMAKU_ALLOW_TOP = "danmaku_allow_top"
@@ -1159,10 +1153,21 @@ class AppPrefs(context: Context) {
                 KEY_SPONSOR_BLOCK_PRIVATE_USER_ID,
             )
 
+        private val CONFIG_EXCLUDED_KEYS: Set<String> =
+            CREDENTIAL_KEYS +
+                setOf(
+                    KEY_BUVID_ACTIVATED_MID,
+                    KEY_BUVID_ACTIVATED_EPOCH_DAY,
+                    KEY_SEARCH_HISTORY,
+                    KEY_DEVICE_BUVID,
+                    KEY_DEVICE_UUID,
+                )
+
         private val DIAGNOSTIC_EXCLUDED_KEYS: Set<String> =
             CREDENTIAL_KEYS +
                 setOf(
                     KEY_BUVID_ACTIVATED_MID,
+                    KEY_BUVID_ACTIVATED_EPOCH_DAY,
                     KEY_SEARCH_HISTORY,
                 )
 

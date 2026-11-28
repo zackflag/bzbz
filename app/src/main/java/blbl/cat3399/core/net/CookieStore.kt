@@ -17,6 +17,7 @@ class CookieStore(
     private val prefs: SharedPreferences =
         context.getSharedPreferences("blbl_cookie_store", Context.MODE_PRIVATE)
 
+    private val lock = Any()
     private val store: ConcurrentHashMap<String, MutableList<Cookie>> = ConcurrentHashMap()
 
     init {
@@ -25,20 +26,21 @@ class CookieStore(
 
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
-        for (cookie in cookies) {
-            val key = cookie.domain
-            val list = (store[key] ?: mutableListOf()).toMutableList()
-            list.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-            list.add(cookie)
-            store[key] = list
+        synchronized(lock) {
+            for (cookie in cookies) {
+                upsertLocked(cookie)
+            }
+            persistToDiskLocked()
         }
-        persistToDisk()
         AppLog.d("CookieStore", "saveFromResponse host=${url.host} +${cookies.size}")
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        val now = System.currentTimeMillis()
-        val list = store.values.flatten().filter { it.expiresAt >= now && it.matches(url) }
+        val list =
+            synchronized(lock) {
+                val now = System.currentTimeMillis()
+                store.values.flatten().filter { it.expiresAt >= now && it.matches(url) }
+            }
         if (list.isNotEmpty()) AppLog.v("CookieStore", "loadForRequest host=${url.host} cookies=${list.size}")
         return list
     }
@@ -59,62 +61,93 @@ class CookieStore(
     }
 
     fun hasSessData(): Boolean {
-        val now = System.currentTimeMillis()
-        return store.values.flatten().any { it.name == "SESSDATA" && it.expiresAt >= now }
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            return store.values.flatten().any { it.name == "SESSDATA" && it.expiresAt >= now }
+        }
     }
 
     fun getCookieValue(name: String): String? {
-        val now = System.currentTimeMillis()
-        return store.values.flatten().firstOrNull { it.name == name && it.expiresAt >= now }?.value
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            return store.values.flatten().firstOrNull { it.name == name && it.expiresAt >= now }?.value
+        }
     }
 
     fun getCookie(name: String): Cookie? {
-        val now = System.currentTimeMillis()
-        return store.values.flatten().firstOrNull { it.name == name && it.expiresAt >= now }
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            return store.values.flatten().firstOrNull { it.name == name && it.expiresAt >= now }
+        }
     }
 
     fun upsert(cookie: Cookie) {
-        val key = cookie.domain
-        val list = (store[key] ?: mutableListOf()).toMutableList()
-        list.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-        list.add(cookie)
-        store[key] = list
-        persistToDisk()
+        synchronized(lock) {
+            upsertLocked(cookie)
+            persistToDiskLocked()
+        }
     }
 
     fun upsertAll(cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
-        for (cookie in cookies) {
-            val key = cookie.domain
-            val list = (store[key] ?: mutableListOf()).toMutableList()
-            list.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-            list.add(cookie)
-            store[key] = list
+        synchronized(lock) {
+            for (cookie in cookies) {
+                upsertLocked(cookie)
+            }
+            persistToDiskLocked()
         }
-        persistToDisk()
     }
 
     fun clearAll() {
-        store.clear()
-        prefs.edit().clear().apply()
+        synchronized(lock) {
+            store.clear()
+            prefs.edit().clear().apply()
+        }
+    }
+
+    fun clearSessionCookiesKeepNames(keepNames: Set<String>) {
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val preserved =
+                store.values
+                    .flatten()
+                    .filter { it.name in keepNames && it.expiresAt >= now }
+            store.clear()
+            for (cookie in preserved) {
+                upsertLocked(cookie)
+            }
+            persistToDiskLocked()
+        }
     }
 
     fun exportSnapshotJson(includeExpired: Boolean = false): JSONObject {
-        return buildJsonRoot(includeExpired = includeExpired)
+        synchronized(lock) {
+            return buildJsonRootLocked(includeExpired = includeExpired)
+        }
     }
 
     fun replaceAllFromJson(
         root: JSONObject,
         sync: Boolean = false,
     ) {
-        val parsed = parseJsonRoot(root)
-        store.clear()
-        store.putAll(parsed)
-        persistToDisk(sync = sync)
+        synchronized(lock) {
+            val parsed = parseJsonRoot(root)
+            store.clear()
+            store.putAll(parsed)
+            persistToDiskLocked(sync = sync)
+        }
     }
 
-    private fun persistToDisk(sync: Boolean = false) {
-        val editor = prefs.edit().putString("cookies", buildJsonRoot(includeExpired = true).toString())
+    private fun upsertLocked(cookie: Cookie) {
+        val key = cookie.domain
+        val list = (store[key] ?: mutableListOf()).toMutableList()
+        list.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+        list.add(cookie)
+        store[key] = list
+    }
+
+    private fun persistToDiskLocked(sync: Boolean = false) {
+        val editor = prefs.edit().putString("cookies", buildJsonRootLocked(includeExpired = false).toString())
         if (sync) {
             check(editor.commit()) { "保存 Cookie 失败" }
         } else {
@@ -126,23 +159,27 @@ class CookieStore(
         val raw = prefs.getString("cookies", null) ?: return
         runCatching {
             val root = JSONObject(raw)
-            store.clear()
-            store.putAll(parseJsonRoot(root))
-            AppLog.i("CookieStore", "loadFromDisk hosts=${store.size}")
+            synchronized(lock) {
+                store.clear()
+                store.putAll(parseJsonRoot(root))
+                AppLog.i("CookieStore", "loadFromDisk hosts=${store.size}")
+            }
         }.onFailure {
             AppLog.w("CookieStore", "loadFromDisk failed; clearing", it)
-            store.clear()
-            prefs.edit().clear().apply()
+            synchronized(lock) {
+                store.clear()
+                prefs.edit().clear().apply()
+            }
         }
     }
 
-    private fun buildJsonRoot(includeExpired: Boolean): JSONObject {
+    private fun buildJsonRootLocked(includeExpired: Boolean): JSONObject {
         val now = System.currentTimeMillis()
         val root = JSONObject()
         for ((host, cookies) in store.entries) {
             val arr = JSONArray()
             cookies.forEach { cookie ->
-                if (!includeExpired && cookie.expiresAt < now) return@forEach
+                if (!includeExpired && cookie.expiresAt <= now) return@forEach
                 val obj = JSONObject()
                 obj.put("name", cookie.name)
                 obj.put("value", cookie.value)
@@ -161,6 +198,7 @@ class CookieStore(
     }
 
     private fun parseJsonRoot(root: JSONObject): ConcurrentHashMap<String, MutableList<Cookie>> {
+        val now = System.currentTimeMillis()
         val parsed = ConcurrentHashMap<String, MutableList<Cookie>>()
         val it = root.keys()
         while (it.hasNext()) {
@@ -169,18 +207,25 @@ class CookieStore(
             val list = mutableListOf<Cookie>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val builder = Cookie.Builder()
-                    .name(obj.getString("name"))
-                    .value(obj.getString("value"))
-                    .path(obj.optString("path", "/"))
+                runCatching {
+                    val name = obj.optString("name", "").trim()
+                    val value = obj.optString("value", "")
+                    if (name.isBlank()) return@runCatching
+                    val expiresAt = obj.optLong("expiresAt", 0L)
+                    if (expiresAt <= 0L || expiresAt <= now) return@runCatching
 
-                val cookieDomain = obj.optString("domain", domain)
-                if (obj.optBoolean("hostOnly", false)) builder.hostOnlyDomain(cookieDomain) else builder.domain(cookieDomain)
-                if (obj.optBoolean("secure", false)) builder.secure()
-                if (obj.optBoolean("httpOnly", false)) builder.httpOnly()
-                val expiresAt = obj.optLong("expiresAt", 0L)
-                if (expiresAt > 0L) builder.expiresAt(expiresAt)
-                list.add(builder.build())
+                    val builder = Cookie.Builder()
+                        .name(name)
+                        .value(value)
+                        .path(obj.optString("path", "/"))
+                        .expiresAt(expiresAt)
+
+                    val cookieDomain = obj.optString("domain", domain)
+                    if (obj.optBoolean("hostOnly", false)) builder.hostOnlyDomain(cookieDomain) else builder.domain(cookieDomain)
+                    if (obj.optBoolean("secure", false)) builder.secure()
+                    if (obj.optBoolean("httpOnly", false)) builder.httpOnly()
+                    list.add(builder.build())
+                }
             }
             if (list.isNotEmpty()) parsed[domain] = list
         }

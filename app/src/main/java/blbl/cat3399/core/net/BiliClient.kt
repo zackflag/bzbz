@@ -5,8 +5,12 @@ import blbl.cat3399.core.account.AccountSessionStore
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.prefs.AppPrefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -40,6 +44,8 @@ object BiliClient {
     lateinit var cdnOkHttp: OkHttpClient
         private set
 
+    private lateinit var cdnOkHttpNoCookies: OkHttpClient
+
     lateinit var appCdnOkHttp: OkHttpClient
         private set
 
@@ -54,6 +60,7 @@ object BiliClient {
 
     @Volatile
     private var wbiKeys: WbiSigner.Keys? = null
+    private val wbiMutex = Mutex()
 
     fun init(context: Context) {
         prefs = AppPrefs(context.applicationContext)
@@ -91,7 +98,12 @@ object BiliClient {
 
         apiOkHttpNoCookies = apiOkHttp.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
 
+        val mediaPool = ConnectionPool(10, 5, TimeUnit.MINUTES)
+        val mediaDispatcher = Dispatcher()
+
         cdnOkHttp = baseClient.newBuilder()
+            .connectionPool(mediaPool)
+            .dispatcher(mediaDispatcher)
             .addInterceptor { chain ->
                 val ua = prefs.userAgent
                 val original = chain.request()
@@ -110,24 +122,20 @@ object BiliClient {
             }
             .build()
 
+        cdnOkHttpNoCookies = cdnOkHttp.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+
         appCdnOkHttp = baseClient.newBuilder()
+            .connectionPool(mediaPool)
+            .dispatcher(mediaDispatcher)
             .cookieJar(CookieJar.NO_COOKIES)
             .protocols(listOf(Protocol.HTTP_1_1))
             .addInterceptor { chain ->
                 val original = chain.request()
-                val defaultPort = if (original.url.isHttps) 443 else 80
-                val hostHeader =
-                    if (original.url.port == defaultPort) {
-                        original.url.host
-                    } else {
-                        "${original.url.host}:${original.url.port}"
-                    }
                 val req =
                     original
                         .newBuilder()
                         .header("User-Agent", APP_CDN_USER_AGENT)
                         .header("Accept-Encoding", "identity")
-                        .header("Host", hostHeader)
                         .header("Connection", "Keep-Alive")
                         .build()
                 val start = System.nanoTime()
@@ -147,15 +155,27 @@ object BiliClient {
         accounts.clearAllAccountsAndCurrentSession(appPrefs = prefs, cookies = cookies)
     }
 
+    fun clearWbiKeys() {
+        wbiKeys = null
+    }
+
+    private fun isCdnHost(host: String): Boolean {
+        val normalized = host.lowercase(java.util.Locale.US)
+        return normalized == "hdslb.com" ||
+            normalized.endsWith(".hdslb.com") ||
+            normalized == "bilivideo.com" ||
+            normalized.endsWith(".bilivideo.com") ||
+            normalized == "bilivideo.cn" ||
+            normalized.endsWith(".bilivideo.cn")
+    }
+
     private fun clientFor(url: String, noCookies: Boolean = false): OkHttpClient {
         val host = runCatching { url.toHttpUrl().host }.getOrNull().orEmpty()
-        return if (
-            host.endsWith("hdslb.com") ||
-            host.contains("bilivideo.com") ||
-            host.contains("bilivideo.cn") ||
-            host.contains("mcdn.bilivideo")
-        ) cdnOkHttp else apiOkHttp
-            .let { if (noCookies) apiOkHttpNoCookies else apiOkHttp }
+        return if (isCdnHost(host)) {
+            if (noCookies) cdnOkHttpNoCookies else cdnOkHttp
+        } else {
+            if (noCookies) apiOkHttpNoCookies else apiOkHttp
+        }
     }
 
     suspend fun requestString(
@@ -215,10 +235,8 @@ object BiliClient {
         res.use { r ->
             val bytes = withContext(Dispatchers.IO) { r.body?.bytes() ?: ByteArray(0) }
             if (!r.isSuccessful) {
-                // Some networks/proxies may return unexpected non-2xx (e.g. 304) while still
-                // attaching a body; prefer using the body when available to avoid breaking flows
-                // like danmaku segment parsing.
-                if (bytes.isNotEmpty()) return bytes
+                // Only treat HTTP 304 with non-empty body as usable cache content; reject 4xx/5xx error pages.
+                if (r.code == 304 && bytes.isNotEmpty()) return bytes
                 throw IOException("HTTP ${r.code} ${r.message}")
             }
             return bytes
@@ -226,22 +244,33 @@ object BiliClient {
     }
 
     suspend fun ensureWbiKeys(): WbiSigner.Keys {
-        val cached = wbiKeys
         val nowSec = System.currentTimeMillis() / 1000
+        val cached = wbiKeys
         if (cached != null && nowSec - cached.fetchedAtEpochSec < 12 * 60 * 60) return cached
 
-        val url = "$BASE/x/web-interface/nav"
-        val json = getJson(url)
-        val data = json.optJSONObject("data") ?: JSONObject()
-        val wbi = data.optJSONObject("wbi_img") ?: JSONObject()
-        val imgUrl = wbi.optString("img_url", "")
-        val subUrl = wbi.optString("sub_url", "")
-        val imgKey = imgUrl.substringAfterLast('/').substringBefore('.')
-        val subKey = subUrl.substringAfterLast('/').substringBefore('.')
-        val keys = WbiSigner.Keys(imgKey = imgKey, subKey = subKey, fetchedAtEpochSec = nowSec)
-        wbiKeys = keys
-        AppLog.i(TAG, "ensureWbiKeys imgKey=${imgKey.take(6)} subKey=${subKey.take(6)} isLogin=${data.optBoolean("isLogin")}")
-        return keys
+        return wbiMutex.withLock {
+            val innerNowSec = System.currentTimeMillis() / 1000
+            val innerCached = wbiKeys
+            if (innerCached != null && innerNowSec - innerCached.fetchedAtEpochSec < 12 * 60 * 60) {
+                return@withLock innerCached
+            }
+
+            val url = "$BASE/x/web-interface/nav"
+            val json = getJson(url)
+            val data = json.optJSONObject("data") ?: JSONObject()
+            val wbi = data.optJSONObject("wbi_img") ?: JSONObject()
+            val imgUrl = wbi.optString("img_url", "")
+            val subUrl = wbi.optString("sub_url", "")
+            val imgKey = imgUrl.substringAfterLast('/').substringBefore('.').trim()
+            val subKey = subUrl.substringAfterLast('/').substringBefore('.').trim()
+            if (imgKey.isBlank() || subKey.isBlank()) {
+                throw IOException("empty wbi keys")
+            }
+            val keys = WbiSigner.Keys(imgKey = imgKey, subKey = subKey, fetchedAtEpochSec = innerNowSec)
+            wbiKeys = keys
+            AppLog.i(TAG, "ensureWbiKeys imgKey=${imgKey.take(6)} subKey=${subKey.take(6)} isLogin=${data.optBoolean("isLogin")}")
+            keys
+        }
     }
 
     fun withQuery(url: String, params: Map<String, String>): String {

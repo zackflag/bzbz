@@ -2,11 +2,14 @@ package blbl.cat3399.feature.risk
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.lifecycle.lifecycleScope
@@ -14,9 +17,13 @@ import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.ui.BaseActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GaiaVgateActivity : BaseActivity() {
     private lateinit var status: TextView
@@ -61,8 +68,23 @@ class GaiaVgateActivity : BaseActivity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
                 settings.mediaPlaybackRequiresUserGesture = false
                 webChromeClient = WebChromeClient()
+                webViewClient =
+                    object : WebViewClient() {
+                        @Suppress("DEPRECATION")
+                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                            val parsed = url?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return true
+                            return !isAllowedGaiaUrl(parsed)
+                        }
+
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val uri = request?.url ?: return true
+                            return !isAllowedGaiaUrl(uri)
+                        }
+                    }
             }
 
         val root =
@@ -95,6 +117,7 @@ class GaiaVgateActivity : BaseActivity() {
                     null,
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 AppLog.e("GaiaVgate", "register failed $registerContext", t)
                 status.text = "申请失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}"
             }
@@ -109,15 +132,29 @@ class GaiaVgateActivity : BaseActivity() {
         super.onDestroy()
     }
 
+    private fun isAllowedGaiaUrl(uri: Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase(Locale.US).orEmpty()
+        return host == "bilibili.com" ||
+            host.endsWith(".bilibili.com") ||
+            host == "geetest.com" ||
+            host.endsWith(".geetest.com") ||
+            host == "hdslb.com" ||
+            host.endsWith(".hdslb.com")
+    }
+
     private inner class Bridge(
         private val token: String,
     ) {
+        private val submitted = AtomicBoolean(false)
+
         @JavascriptInterface
         fun onGeetestResult(validate: String?, seccode: String?, geetestChallenge: String?) {
             val v = validate.orEmpty().trim()
             val s = seccode.orEmpty().trim()
             val c = geetestChallenge.orEmpty().trim()
             if (v.isBlank() || s.isBlank() || c.isBlank()) return
+            if (!submitted.compareAndSet(false, true)) return
 
             lifecycleScope.launch {
                 try {
@@ -135,6 +172,8 @@ class GaiaVgateActivity : BaseActivity() {
                     setResult(RESULT_OK, out)
                     finish()
                 } catch (t: Throwable) {
+                    submitted.set(false)
+                    if (t is CancellationException) throw t
                     AppLog.e("GaiaVgate", "validate failed token=${token.take(8)}", t)
                     status.text = "提交失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}"
                 }
@@ -143,8 +182,8 @@ class GaiaVgateActivity : BaseActivity() {
     }
 
     private fun geetestHtml(gt: String, challenge: String): String {
-        val safeGt = gt.replace("'", "\\'")
-        val safeChallenge = challenge.replace("'", "\\'")
+        val safeGtJson = JSONObject.quote(gt)
+        val safeChallengeJson = JSONObject.quote(challenge)
         return """
 <!DOCTYPE html>
 <html>
@@ -168,8 +207,8 @@ class GaiaVgateActivity : BaseActivity() {
         return;
       }
       initGeetest({
-        gt: '$safeGt',
-        challenge: '$safeChallenge',
+        gt: $safeGtJson,
+        challenge: $safeChallengeJson,
         new_captcha: true,
         product: 'bind',
         offline: false,

@@ -3,6 +3,9 @@ package blbl.cat3399.core.api.video.app
 import bilibili.community.service.dm.v1.DMGrpc
 import bilibili.community.service.dm.v1.DmViewReq
 import blbl.cat3399.core.api.video.VideoSubtitle
+import blbl.cat3399.core.net.BiliClient
+import io.grpc.Channel
+import io.grpc.ClientInterceptors
 import io.grpc.ManagedChannel
 import io.grpc.ManagedChannelBuilder
 import java.util.concurrent.TimeUnit
@@ -16,9 +19,16 @@ internal object DmViewGrpcApi {
 
     suspend fun subtitles(aid: Long, cid: Long): List<VideoSubtitle> =
         withContext(Dispatchers.IO) {
+            val baseChannel = channel()
+            val callChannel: Channel =
+                runCatching {
+                    val session = BiliClient.prefs.appAuthSession ?: return@runCatching baseChannel
+                    val buvid = BiliClient.prefs.deviceBuvid.trim().takeIf { it.isNotBlank() } ?: return@runCatching baseChannel
+                    ClientInterceptors.intercept(baseChannel, AppGrpcMetadataInterceptor(session = session, buvid = buvid))
+                }.getOrDefault(baseChannel)
             val reply =
                 DMGrpc
-                    .newBlockingStub(channel())
+                    .newBlockingStub(callChannel)
                     .withDeadlineAfter(GRPC_DEADLINE_SECONDS, TimeUnit.SECONDS)
                     .dmView(
                         DmViewReq
@@ -47,9 +57,16 @@ internal object DmViewGrpcApi {
         return ManagedChannelBuilder
             .forAddress(GRPC_HOST, GRPC_PORT)
             .useTransportSecurity()
+            .idleTimeout(5, TimeUnit.MINUTES)
             .executor(Dispatchers.IO.asExecutor())
             .build()
             .also { cachedChannel = it }
+    }
+
+    @Synchronized
+    fun shutdownChannel() {
+        cachedChannel?.shutdownNow()
+        cachedChannel = null
     }
 
     private const val GRPC_HOST = "grpc.biliapi.net"

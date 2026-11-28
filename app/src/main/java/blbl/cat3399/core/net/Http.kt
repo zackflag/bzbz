@@ -1,5 +1,6 @@
 package blbl.cat3399.core.net
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Dns
@@ -11,6 +12,7 @@ import java.net.UnknownHostException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+@OptIn(ExperimentalCoroutinesApi::class)
 suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation {
         runCatching { cancel() }
@@ -21,7 +23,13 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
         }
 
         override fun onResponse(call: Call, response: Response) {
-            cont.resume(response)
+            if (!cont.isActive) {
+                response.close()
+                return
+            }
+            cont.resume(response) {
+                response.close()
+            }
         }
     })
 }

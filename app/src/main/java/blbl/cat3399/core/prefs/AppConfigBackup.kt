@@ -2,6 +2,7 @@ package blbl.cat3399.core.prefs
 
 import blbl.cat3399.BuildConfig
 import blbl.cat3399.core.account.AccountSessionStore
+import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.net.CookieStore
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -107,11 +108,19 @@ object AppConfigBackup {
                 null
             }
 
+        val configPrefsJson = config.optJSONObject(KEY_PREFS) ?: error("配置文件缺少 config.prefs 字段")
+        val credentialPrefsJson = credentials?.optJSONObject(KEY_PREFS) ?: JSONObject()
+        val cookiesJson = credentials?.optJSONObject(KEY_COOKIES) ?: JSONObject()
+        SharedPreferencesSnapshot.validate(configPrefsJson)
+        if (credentials != null) {
+            SharedPreferencesSnapshot.validate(credentialPrefsJson)
+        }
+
         return ParsedBackup(
             includesCredentials = credentials != null,
-            configPrefsJson = config.optJSONObject(KEY_PREFS) ?: error("配置文件缺少 config.prefs 字段"),
-            credentialPrefsJson = credentials?.optJSONObject(KEY_PREFS) ?: JSONObject(),
-            cookiesJson = credentials?.optJSONObject(KEY_COOKIES) ?: JSONObject(),
+            configPrefsJson = configPrefsJson,
+            credentialPrefsJson = credentialPrefsJson,
+            cookiesJson = cookiesJson,
             accountsJson = credentials?.optJSONObject(KEY_ACCOUNTS),
         )
     }
@@ -122,6 +131,10 @@ object AppConfigBackup {
         cookies: CookieStore,
         accounts: AccountSessionStore,
     ) {
+        SharedPreferencesSnapshot.validate(parsed.configPrefsJson)
+        if (parsed.includesCredentials) {
+            SharedPreferencesSnapshot.validate(parsed.credentialPrefsJson)
+        }
         prefs.replaceConfigFromSnapshotJson(parsed.configPrefsJson)
         if (parsed.includesCredentials) {
             prefs.replaceCredentialsFromSnapshotJson(parsed.credentialPrefsJson)
@@ -132,6 +145,7 @@ object AppConfigBackup {
             } else {
                 accounts.replaceWithCurrentSessionIfPresent(appPrefs = prefs, cookies = cookies)
             }
+            runCatching { BiliApi.clearAccountCaches() }
         }
     }
 

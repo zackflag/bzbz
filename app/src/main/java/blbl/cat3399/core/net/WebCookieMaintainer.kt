@@ -3,6 +3,7 @@ package blbl.cat3399.core.net
 import android.util.Base64
 import android.os.SystemClock
 import blbl.cat3399.core.log.AppLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -108,18 +109,25 @@ object WebCookieMaintainer {
                     if (cookie.isNotBlank()) put("Cookie", cookie)
                 }
 
-            BiliClient.requestString(
-                "https://api.bilibili.com/x/internal/gaia-gateway/ExClimbWuzhi",
-                method = "POST",
-                headers = headers,
-                body = body,
-                noCookies = true,
-            )
+            val respRaw =
+                BiliClient.requestString(
+                    "https://api.bilibili.com/x/internal/gaia-gateway/ExClimbWuzhi",
+                    method = "POST",
+                    headers = headers,
+                    body = body,
+                    noCookies = true,
+                )
+            val respJson = withContext(Dispatchers.Default) { JSONObject(respRaw) }
+            val code = respJson.optInt("code", -1)
+            if (code != 0) {
+                error("ExClimbWuzhi code=$code msg=${respJson.optString("message", "")}")
+            }
 
             BiliClient.prefs.buvidActivatedMid = mid
             BiliClient.prefs.buvidActivatedEpochDay = epochDay
             AppLog.i(TAG, "buvidActive ok mid=$mid")
         }.onFailure {
+            if (it is CancellationException) throw it
             AppLog.w(TAG, "buvidActive failed", it)
         }
     }
@@ -156,7 +164,10 @@ object WebCookieMaintainer {
         if (needHomepage) {
             val t0 = SystemClock.elapsedRealtime()
             runCatching { BiliClient.getBytes("https://www.bilibili.com/") }
-                .onFailure { AppLog.w(TAG, "ensureWebFingerprintCookies homepage failed", it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    AppLog.w(TAG, "ensureWebFingerprintCookies homepage failed", it)
+                }
             AppLog.i(TAG, "ensureWebFingerprintCookies homepage cost=${SystemClock.elapsedRealtime() - t0}ms")
         }
 
@@ -177,6 +188,7 @@ object WebCookieMaintainer {
                 }
                 if (out.isNotEmpty()) BiliClient.cookies.upsertAll(out)
             }.onFailure {
+                if (it is CancellationException) throw it
                 AppLog.w(TAG, "ensureWebFingerprintCookies finger/spi failed", it)
             }
             AppLog.i(TAG, "ensureWebFingerprintCookies finger/spi cost=${SystemClock.elapsedRealtime() - t0}ms")
@@ -190,7 +202,6 @@ object WebCookieMaintainer {
         val existing = BiliClient.cookies.getCookie("bili_ticket")
         if (existing != null && existing.expiresAt - nowMs > 6 * 60 * 60 * 1000) return
         if (BiliClient.prefs.biliTicketCheckedEpochDay == epochDay) return
-        BiliClient.prefs.biliTicketCheckedEpochDay = epochDay
 
         runCatching {
             val ts = (nowMs / 1000).toString()
@@ -212,11 +223,13 @@ object WebCookieMaintainer {
                     method = "POST",
                     body = ByteArray(0).toRequestBody(null),
                 ).let { raw -> withContext(Dispatchers.Default) { JSONObject(raw) } }
+            val code = json.optInt("code", 0)
+            if (code != 0) error("GenWebTicket code=$code")
             val data = json.optJSONObject("data") ?: JSONObject()
             val ticket = data.optString("ticket", "").trim()
             val createdAt = data.optLong("created_at", 0L)
             val ttl = data.optLong("ttl", 0L)
-            if (ticket.isBlank() || createdAt <= 0L || ttl <= 0L) return@runCatching
+            if (ticket.isBlank() || createdAt <= 0L || ttl <= 0L) error("GenWebTicket empty data")
 
             val expiresSec = createdAt + ttl
             val expiresAt = expiresSec * 1000L
@@ -226,8 +239,10 @@ object WebCookieMaintainer {
                     buildCookie(name = "bili_ticket_expires", value = expiresSec.toString(), expiresAt = expiresAt),
                 ),
             )
+            BiliClient.prefs.biliTicketCheckedEpochDay = epochDay
             AppLog.i(TAG, "bili_ticket updated")
         }.onFailure {
+            if (it is CancellationException) throw it
             AppLog.w(TAG, "ensureBiliTicket failed", it)
         }
     }
@@ -249,6 +264,8 @@ object WebCookieMaintainer {
                         mapOf("csrf" to biliJct),
                     )
                 val info = BiliClient.getJson(infoUrl)
+                val infoCode = info.optInt("code", 0)
+                if (infoCode != 0) error("cookie/info code=$infoCode")
                 val data = info.optJSONObject("data") ?: JSONObject()
                 val shouldRefresh = data.optBoolean("refresh", false)
                 if (!shouldRefresh) return@runCatching
@@ -270,6 +287,8 @@ object WebCookieMaintainer {
                                 "refresh_token" to refreshToken,
                             ),
                     )
+                val refreshCode = refreshResult.optInt("code", 0)
+                if (refreshCode != 0) error("cookie/refresh code=$refreshCode")
                 val refreshData = refreshResult.optJSONObject("data") ?: JSONObject()
                 val newRefreshToken = refreshData.optString("refresh_token", "").trim()
                 if (newRefreshToken.isNotBlank()) BiliClient.prefs.webRefreshToken = newRefreshToken
@@ -284,10 +303,13 @@ object WebCookieMaintainer {
                                 "refresh_token" to refreshToken,
                             ),
                     )
+                }.onFailure { confirmErr ->
+                    if (confirmErr is CancellationException) throw confirmErr
                 }
 
                 AppLog.i(TAG, "web cookie refreshed")
             }.onFailure {
+                if (it is CancellationException) throw it
                 AppLog.w(TAG, "refreshCookieIfNeededOncePerDay failed", it)
                 return@withLock
             }

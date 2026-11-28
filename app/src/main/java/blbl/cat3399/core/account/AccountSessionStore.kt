@@ -2,6 +2,7 @@ package blbl.cat3399.core.account
 
 import android.content.Context
 import android.content.SharedPreferences
+import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.net.CookieStore
 import blbl.cat3399.core.prefs.AppPrefs
 import org.json.JSONArray
@@ -170,6 +171,7 @@ class AccountSessionStore(
     ) {
         appPrefs.replaceCredentialsFromSnapshotJson(JSONObject(record.credentialPrefsJson.toString()))
         cookies.replaceAllFromJson(JSONObject(record.cookiesJson.toString()), sync = true)
+        runCatching { BiliApi.clearAccountCaches() }
     }
 
     private fun clearCurrentSession(
@@ -183,6 +185,7 @@ class AccountSessionStore(
         appPrefs.biliTicketCheckedEpochDay = -1L
         appPrefs.gaiaVgateVVoucher = null
         appPrefs.gaiaVgateVVoucherSavedAtMs = -1L
+        runCatching { BiliApi.clearAccountCaches() }
     }
 
     private fun currentMid(

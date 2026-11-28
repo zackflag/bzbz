@@ -87,9 +87,22 @@ internal class FileLogWriter(
             try {
                 try {
                     openNextFile()
-                    cleanOldFiles()
                 } catch (e: Exception) {
                     disableWrites("initialize file log failed", e)
+                }
+                if (!writeDisabled) {
+                    try {
+                        cleanOldFiles()
+                    } catch (e: Exception) {
+                        onFailure("clean old file logs failed", e)
+                    }
+                    runCatching {
+                        directory.listFiles()
+                            ?.filter { it.isDirectory && it.name.startsWith("log_snapshot_") }
+                            ?.forEach { it.deleteRecursively() }
+                    }.onFailure { e ->
+                        onFailure("clean orphan log snapshots failed", e)
+                    }
                 }
                 while (isActive) {
                     withTimeoutOrNull(1_000L) { wake.receive() }

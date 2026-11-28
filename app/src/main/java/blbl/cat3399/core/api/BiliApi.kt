@@ -40,6 +40,8 @@ import blbl.cat3399.core.api.video.VideoShotInfo
 import blbl.cat3399.core.api.video.VideoShotRequest
 import blbl.cat3399.core.api.video.VideoSubtitle
 import blbl.cat3399.core.api.video.VideoTagsRequest
+import blbl.cat3399.core.api.video.app.BiliClientAppVideoGrpcTransport
+import blbl.cat3399.core.api.video.app.DmViewGrpcApi
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.PiliWebHeaders
 import blbl.cat3399.core.net.WebCookieMaintainer
@@ -47,6 +49,7 @@ import blbl.cat3399.core.util.Format
 import blbl.cat3399.core.util.parseBangumiRedirectUrl
 import blbl.cat3399.proto.dm.DmSegMobileReply
 import blbl.cat3399.proto.dmview.DmWebViewReply
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -67,12 +70,18 @@ object BiliApi {
     private const val PGC_PAGE_BUILD_DEFAULT = 8130300
     private const val PGC_PAGE_MOBI_APP_DEFAULT = "android"
 
-    // https://www.bilibili.com/read/cv11815732
-    private const val BV_XOR = 177451812L
-    private const val BV_ADD = 8728348608L
-    private val BV_TABLE = "fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF"
-    private val BV_POS = intArrayOf(11, 10, 3, 8, 4, 6)
+    private const val BV_XOR = 23442827791579L
+    private const val BV_MAX_AID = 1L shl 51
+    private const val BV_BASE = 58L
+    private const val BV_TABLE = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
     private val BV_REGEX = Regex("BV[0-9A-Za-z]{10}")
+
+    fun clearAccountCaches() {
+        runCatching { BiliClient.clearWbiKeys() }
+        VideoApi.clearDmFilterUserCache()
+        BiliClientAppVideoGrpcTransport.shutdownChannel()
+        DmViewGrpcApi.shutdownChannel()
+    }
 
     private fun extractVVoucher(json: JSONObject): String? {
         val data = json.optJSONObject("data") ?: json.optJSONObject("result") ?: return null
@@ -326,6 +335,11 @@ object BiliApi {
             mapOf("vmid" to vmid.toString()),
         )
         val json = BiliClient.getJson(url)
+        val code = json.optInt("code", 0)
+        if (code != 0) {
+            val msg = json.optString("message", json.optString("msg", ""))
+            throw BiliApiException(apiCode = code, apiMessage = msg)
+        }
         val data = json.optJSONObject("data") ?: JSONObject()
         return RelationStat(
             following = data.optLong("following"),
@@ -637,7 +651,10 @@ object BiliApi {
         val enriched = folders.toMutableList()
         for (idx in missingIndices) {
             val f = folders[idx]
-            val info = runCatching { favFolderInfo(f.mediaId) }.getOrNull()
+            val info =
+                runCatching { favFolderInfo(f.mediaId) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
             if (info != null && !info.coverUrl.isNullOrBlank()) {
                 enriched[idx] = f.copy(coverUrl = info.coverUrl)
             }
@@ -1666,16 +1683,22 @@ object BiliApi {
         return BV_REGEX.find(jumpUrl)?.value
     }
 
-    private fun avToBv(aid: Long): String? {
-        if (aid <= 0) return null
-        val x = (aid xor BV_XOR) + BV_ADD
-        val out = "BV1  4 1 7  ".toCharArray()
-        var pow = 1L
-        for (i in 0 until 6) {
-            val idx = ((x / pow) % 58L).toInt()
-            out[BV_POS[i]] = BV_TABLE[idx]
-            pow *= 58L
+    internal fun avToBv(aid: Long): String? {
+        if (aid <= 0L || aid >= BV_MAX_AID) return null
+        val out = "BV1000000000".toCharArray()
+        var bvIndex = out.lastIndex
+        var tmp = (BV_MAX_AID or aid) xor BV_XOR
+        while (tmp > 0L && bvIndex >= 3) {
+            out[bvIndex] = BV_TABLE[(tmp % BV_BASE).toInt()]
+            tmp /= BV_BASE
+            bvIndex--
         }
+        val t3 = out[3]
+        out[3] = out[9]
+        out[9] = t3
+        val t4 = out[4]
+        out[4] = out[7]
+        out[7] = t4
         return String(out)
     }
 
@@ -1818,6 +1841,11 @@ object BiliApi {
         if (!offset.isNullOrBlank()) params["offset"] = offset
         val url = BiliClient.withQuery("https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all", params)
         val json = BiliClient.getJson(url)
+        val code = json.optInt("code", 0)
+        if (code != 0) {
+            val msg = json.optString("message", json.optString("msg", ""))
+            throw BiliApiException(apiCode = code, apiMessage = msg)
+        }
         val data = json.optJSONObject("data") ?: JSONObject()
         val hasMore = data.optBoolean("has_more", false)
         val items = data.optJSONArray("items") ?: JSONArray()
@@ -1890,6 +1918,11 @@ object BiliApi {
         if (!offset.isNullOrBlank()) params["offset"] = offset
         val url = BiliClient.withQuery("https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space", params)
         val json = BiliClient.getJson(url)
+        val code = json.optInt("code", 0)
+        if (code != 0) {
+            val msg = json.optString("message", json.optString("msg", ""))
+            throw BiliApiException(apiCode = code, apiMessage = msg)
+        }
         val data = json.optJSONObject("data") ?: JSONObject()
         val items = data.optJSONArray("items") ?: JSONArray()
         val hasMore = data.optBoolean("has_more", false)
