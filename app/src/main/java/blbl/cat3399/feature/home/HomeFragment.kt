@@ -212,6 +212,7 @@ class HomeFragment : Fragment(), VideoGridTabSwitchFocusHost, BackPressHandler {
         pageCallback = null
         mediator?.detach()
         mediator = null
+        binding.viewPager.adapter = null
         tabs = emptyList()
         _binding = null
         super.onDestroyView()

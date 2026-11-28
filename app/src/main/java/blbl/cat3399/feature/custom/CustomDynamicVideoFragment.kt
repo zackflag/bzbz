@@ -53,6 +53,7 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
     private val binding get() = _binding!!
 
     private lateinit var adapter: VideoCardAdapter
+    private var actionController: VideoCardActionController? = null
     private var initialLoadTriggered: Boolean = false
 
     private val loadedStableKeys = HashSet<String>()
@@ -73,7 +74,7 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         if (!::adapter.isInitialized) {
-            val actionController =
+            val controller =
                 VideoCardActionController(
                     context = requireContext(),
                     scope = viewLifecycleOwner.lifecycleScope,
@@ -88,6 +89,7 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
                         )
                     },
                 )
+            actionController = controller
             adapter =
                 VideoCardAdapter(
                     onClick = { _, pos ->
@@ -101,8 +103,13 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
                         openUpDetailFromVideoCard(card)
                         true
                     },
-                    actionDelegate = actionController,
+                    actionDelegate = controller,
                 )
+        } else {
+            actionController?.updateScope(
+                context = requireContext(),
+                scope = viewLifecycleOwner.lifecycleScope,
+            )
         }
 
         binding.recycler.adapter = adapter
@@ -187,6 +194,7 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
         dpadGridController = null
         viewportFillMonitor?.release()
         viewportFillMonitor = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }
@@ -449,10 +457,12 @@ class CustomDynamicVideoFragment : Fragment(), RefreshKeyHandler, TabSwitchFocus
 
     private suspend fun fetchVisiblePage(offset: String?): FetchedPage {
         var currentOffset = offset
+        var attempts = 0
         while (true) {
+            attempts++
             val page = BiliApi.dynamicAllVideo(offset = currentOffset)
             val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(page.items, loadedStableKeys)
-            if (visibleItems.isNotEmpty() || page.nextOffset == null || page.nextOffset == currentOffset || page.items.isEmpty()) {
+            if (visibleItems.isNotEmpty() || page.nextOffset == null || page.nextOffset == currentOffset || page.items.isEmpty() || attempts >= 5) {
                 return FetchedPage(
                     items = visibleItems,
                     nextOffset = page.nextOffset,

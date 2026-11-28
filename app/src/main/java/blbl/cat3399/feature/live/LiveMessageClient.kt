@@ -5,6 +5,12 @@ import blbl.cat3399.core.api.LiveSuperChatJsonParser
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.LiveSuperChat
 import blbl.cat3399.core.net.BiliClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -17,6 +23,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.zip.Inflater
@@ -27,6 +34,7 @@ class LiveMessageClient(
     private val onSuperChat: (LiveSuperChat) -> Unit,
     private val onSuperChatDelete: (Set<Long>) -> Unit,
     private val onStatus: (String) -> Unit,
+    private val onDanmakuBatch: ((List<LiveDanmakuEvent>) -> Unit)? = null,
 ) {
     data class LiveDanmakuEvent(
         val text: String,
@@ -36,6 +44,8 @@ class LiveMessageClient(
         val rndTimeMs: Long?,
     )
 
+    private val stateLock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "blbl-live-ws").apply { isDaemon = true }
     }
@@ -49,14 +59,16 @@ class LiveMessageClient(
     @Volatile private var closed: Boolean = false
     @Volatile private var reconnectAttempt: Int = 0
     @Volatile private var hostIndex: Int = 0
+    @Volatile private var tokenRefreshNeeded: Boolean = false
 
-    private var token: String = ""
-    private var hosts: List<BiliApi.LiveDanmuHost> = emptyList()
+    @Volatile private var token: String = ""
+    @Volatile private var hosts: List<BiliApi.LiveDanmuHost> = emptyList()
 
     suspend fun connect() {
         closed = false
         reconnectAttempt = 0
         hostIndex = 0
+        tokenRefreshNeeded = false
 
         val info = BiliApi.liveDanmuInfo(roomId)
         val token = info.token
@@ -65,8 +77,10 @@ class LiveMessageClient(
             onStatus("弹幕连接信息为空")
             return
         }
-        this.token = token
-        this.hosts = hosts
+        synchronized(stateLock) {
+            this.token = token
+            this.hosts = hosts
+        }
         connectCurrentHost()
     }
 
@@ -77,34 +91,43 @@ class LiveMessageClient(
     }
 
     fun close() {
-        closed = true
-        heartbeatTask?.cancel(true)
-        heartbeatTask = null
-        authTimeoutTask?.cancel(true)
-        authTimeoutTask = null
-        reconnectTask?.cancel(true)
-        reconnectTask = null
-        ws?.close(1000, "bye")
-        ws = null
+        val oldWs: WebSocket?
+        synchronized(stateLock) {
+            closed = true
+            heartbeatTask?.cancel(true)
+            heartbeatTask = null
+            authTimeoutTask?.cancel(true)
+            authTimeoutTask = null
+            reconnectTask?.cancel(true)
+            reconnectTask = null
+            oldWs = ws
+            ws = null
+        }
+        scope.cancel()
+        runCatching { oldWs?.close(1000, "bye") }
         scheduler.shutdownNow()
     }
 
     private fun connectCurrentHost() {
-        if (closed) return
-        val host = hosts.getOrNull(hostIndex)
+        val host: BiliApi.LiveDanmuHost?
+        val staleWs: WebSocket?
+        synchronized(stateLock) {
+            if (closed) return
+            host = hosts.getOrNull(hostIndex)
+            staleWs = ws
+            ws = null
+            authed = false
+            heartbeatTask?.cancel(true)
+            heartbeatTask = null
+            authTimeoutTask?.cancel(true)
+            authTimeoutTask = null
+        }
+        runCatching { staleWs?.close(1000, "reconnect") }
+
         if (host == null) {
             onStatus("弹幕连接节点为空")
             return
         }
-
-        authed = false
-        heartbeatTask?.cancel(true)
-        heartbeatTask = null
-        authTimeoutTask?.cancel(true)
-        authTimeoutTask = null
-
-        runCatching { ws?.close(1000, "reconnect") }
-        ws = null
 
         val (scheme, port) =
             when {
@@ -128,48 +151,105 @@ class LiveMessageClient(
                 .header("Referer", "https://live.bilibili.com/")
                 .header("Origin", "https://www.bilibili.com")
                 .build()
-        ws = BiliClient.apiOkHttp.newWebSocket(req, Listener())
+        synchronized(stateLock) {
+            if (closed) return
+            ws = BiliClient.apiOkHttp.newWebSocket(req, Listener())
+        }
     }
 
-    private fun scheduleReconnect(reason: String) {
-        if (closed) return
-        if (hosts.isEmpty()) return
-        if (reconnectTask?.isDone == false) return
+    private fun reconnectNow() {
+        val shouldRefresh = synchronized(stateLock) {
+            if (closed) return
+            tokenRefreshNeeded.also { tokenRefreshNeeded = false }
+        }
+        if (shouldRefresh) {
+            scope.launch {
+                try {
+                    val info = BiliApi.liveDanmuInfo(roomId)
+                    val newToken = info.token
+                    val newHosts = preferHosts(info.hosts)
+                    synchronized(stateLock) {
+                        if (newToken.isNotBlank()) token = newToken
+                        if (newHosts.isNotEmpty()) {
+                            hosts = newHosts
+                            hostIndex = hostIndex.mod(newHosts.size)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    AppLog.w("LiveWs", "refresh danmu info failed roomId=$roomId", t)
+                }
+                connectCurrentHost()
+            }
+        } else {
+            connectCurrentHost()
+        }
+    }
 
-        val delaySec = (1L shl reconnectAttempt.coerceIn(0, 4)).coerceAtMost(10L)
-        reconnectAttempt++
-        hostIndex = (hostIndex + 1).mod(hosts.size)
-        val host = hosts[hostIndex]
-        onStatus("弹幕重连($reconnectAttempt)：${delaySec}s 后尝试 ${host.host}")
-        reconnectTask =
-            scheduler.schedule(
-                { connectCurrentHost() },
-                delaySec,
-                TimeUnit.SECONDS,
-            )
+    private fun scheduleReconnect(reason: String, refreshToken: Boolean = false) {
+        val hostHost: String
+        val delaySec: Long
+        val attemptNum: Int
+        synchronized(stateLock) {
+            if (closed) return
+            if (refreshToken) tokenRefreshNeeded = true
+            if (hosts.isEmpty()) return
+            if (reconnectTask?.isDone == false) return
+            if (scheduler.isShutdown) return
+
+            delaySec = (1L shl reconnectAttempt.coerceIn(0, 4)).coerceAtMost(10L)
+            reconnectAttempt++
+            attemptNum = reconnectAttempt
+            hostIndex = (hostIndex + 1).mod(hosts.size)
+            val host = hosts[hostIndex]
+            hostHost = host.host
+            reconnectTask =
+                try {
+                    scheduler.schedule(
+                        { reconnectNow() },
+                        delaySec,
+                        TimeUnit.SECONDS,
+                    )
+                } catch (_: RejectedExecutionException) {
+                    null
+                }
+        }
+        onStatus("弹幕重连($attemptNum)：${delaySec}s 后尝试 $hostHost")
         AppLog.w("LiveWs", "scheduleReconnect roomId=$roomId reason=$reason")
     }
 
     private fun startHeartbeat() {
-        if (closed) return
-        heartbeatTask?.cancel(true)
-        heartbeatTask = null
-
-        heartbeatTask =
-            scheduler.scheduleWithFixedDelay(
-                {
-                    val hb = "[object Object]".toByteArray(Charsets.UTF_8)
-                    ws?.send(ByteString.of(*buildPacket(op = OP_HEARTBEAT, ver = 1, body = hb)))
-                },
-                30,
-                30,
-                TimeUnit.SECONDS,
-            )
+        synchronized(stateLock) {
+            if (closed || scheduler.isShutdown) return
+            heartbeatTask?.cancel(true)
+            heartbeatTask =
+                try {
+                    scheduler.scheduleWithFixedDelay(
+                        {
+                            val activeWs = synchronized(stateLock) { if (closed) null else ws } ?: return@scheduleWithFixedDelay
+                            val hb = "[object Object]".toByteArray(Charsets.UTF_8)
+                            activeWs.send(ByteString.of(*buildPacket(op = OP_HEARTBEAT, ver = 1, body = hb)))
+                        },
+                        30,
+                        30,
+                        TimeUnit.SECONDS,
+                    )
+                } catch (_: RejectedExecutionException) {
+                    null
+                }
+        }
     }
 
     private inner class Listener(
     ) : WebSocketListener() {
+        private fun isActiveSocket(webSocket: WebSocket): Boolean =
+            synchronized(stateLock) { !closed && ws === webSocket }
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (!isActiveSocket(webSocket)) {
+                runCatching { webSocket.close(1000, "stale") }
+                return
+            }
             onStatus("弹幕已连接")
             val uid =
                 if (!BiliClient.cookies.hasSessData()) {
@@ -194,51 +274,73 @@ class LiveMessageClient(
             val sent = webSocket.send(ByteString.of(*buildPacket(op = OP_AUTH, ver = 1, body = body)))
             AppLog.d("LiveWs", "send auth ok=$sent uid=$uid roomId=$roomId")
 
-            authTimeoutTask?.cancel(true)
-            authTimeoutTask =
-                scheduler.schedule(
-                    {
-                        if (!authed && !closed) {
-                            onStatus("弹幕认证超时，准备重连")
-                            scheduleReconnect("auth timeout")
-                            runCatching { ws?.close(1000, "auth timeout") }
-                        }
-                    },
-                    6,
-                    TimeUnit.SECONDS,
-                )
+            synchronized(stateLock) {
+                if (closed || ws !== webSocket || scheduler.isShutdown) return
+                authTimeoutTask?.cancel(true)
+                authTimeoutTask =
+                    try {
+                        scheduler.schedule(
+                            {
+                                val timedOut = synchronized(stateLock) { !authed && !closed && ws === webSocket }
+                                if (timedOut) {
+                                    onStatus("弹幕认证超时，准备重连")
+                                    scheduleReconnect("auth timeout")
+                                    runCatching { webSocket.close(1000, "auth timeout") }
+                                }
+                            },
+                            6,
+                            TimeUnit.SECONDS,
+                        )
+                    } catch (_: RejectedExecutionException) {
+                        null
+                    }
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (!isActiveSocket(webSocket)) return
             val data = bytes.toByteArray()
-            runCatching { handlePacketBytes(data) }
+            val batch = ArrayList<LiveDanmakuEvent>()
+            runCatching { handlePacketBytes(webSocket, data, batch) }
                 .onFailure { AppLog.w("LiveWs", "handle ws packet failed size=${data.size}", it) }
+            if (batch.isNotEmpty() && isActiveSocket(webSocket)) {
+                val dispatcher = onDanmakuBatch
+                if (dispatcher != null) {
+                    dispatcher(batch)
+                } else {
+                    batch.forEach(onDanmaku)
+                }
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!isActiveSocket(webSocket)) return
             val preview = text.replace("\n", "\\n").replace("\r", "\\r").take(160)
             AppLog.d("LiveWs", "onMessage(text) len=${text.length} preview=$preview")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (!isActiveSocket(webSocket)) return
             onStatus("弹幕连接失败：${t.message}")
             AppLog.w("LiveWs", "onFailure roomId=$roomId code=${response?.code}", t)
             scheduleReconnect("onFailure code=${response?.code} ${t::class.java.simpleName}:${t.message}")
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (!isActiveSocket(webSocket)) return
             onStatus("弹幕断开：$code $reason")
             runCatching { webSocket.close(code, reason) }
             scheduleReconnect("onClosing $code $reason")
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (!isActiveSocket(webSocket)) return
             onStatus("弹幕已断开：$code $reason")
             scheduleReconnect("onClosed $code $reason")
         }
     }
 
-    private fun handlePacketBytes(bytes: ByteArray) {
+    private fun handlePacketBytes(webSocket: WebSocket, bytes: ByteArray, danmakuBatch: MutableList<LiveDanmakuEvent>) {
         parsePackets(bytes).forEach { packet ->
             when (packet.op) {
                 OP_MESSAGE -> {
@@ -252,9 +354,9 @@ class LiveMessageClient(
 
                     // For compressed packets, the payload contains nested packets.
                     if (packet.ver == 2 || packet.ver == 3) {
-                        handlePacketBytes(payload)
+                        handlePacketBytes(webSocket, payload, danmakuBatch)
                     } else {
-                        handleJsonMessage(payload)
+                        handleJsonMessage(payload, danmakuBatch)
                     }
                 }
                 OP_AUTH_REPLY -> {
@@ -267,8 +369,8 @@ class LiveMessageClient(
                         startHeartbeat()
                     } else {
                         onStatus("弹幕认证失败：$text")
-                        scheduleReconnect("auth failed $text")
-                        runCatching { ws?.close(1000, "auth failed") }
+                        scheduleReconnect("auth failed $text", refreshToken = true)
+                        runCatching { webSocket.close(1000, "auth failed") }
                     }
                 }
                 else -> Unit
@@ -276,7 +378,7 @@ class LiveMessageClient(
         }
     }
 
-    private fun handleJsonMessage(body: ByteArray) {
+    private fun handleJsonMessage(body: ByteArray, danmakuBatch: MutableList<LiveDanmakuEvent>) {
         val text = body.toString(Charsets.UTF_8).trim()
         if (text.isBlank()) return
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
@@ -296,11 +398,7 @@ class LiveMessageClient(
                 }.getOrNull()
             val sendTimeMs = obj.optLong("send_time", 0L).takeIf { it > 0L }
             val eventTimeMs = rndTimeMs ?: sendTimeMs ?: System.currentTimeMillis()
-            AppLog.i(
-                "LiveDanmaku",
-                "ws room=$roomId event=$eventTimeMs send=$sendTimeMs rnd=$rndTimeMs color=$color textLen=${msg.length}",
-            )
-            onDanmaku(
+            danmakuBatch.add(
                 LiveDanmakuEvent(
                     text = msg,
                     color = color,

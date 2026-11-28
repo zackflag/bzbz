@@ -51,6 +51,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
     private val binding get() = _binding!!
 
     private lateinit var adapter: VideoCardAdapter
+    private var actionController: VideoCardActionController? = null
     private var preDrawListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
     private var firstDrawLogged: Boolean = false
     private var initialLoadTriggered: Boolean = false
@@ -79,7 +80,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         AppLog.d("VideoGrid", "onViewCreated source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
         if (!::adapter.isInitialized) {
-            val actionController =
+            val controller =
                 VideoCardActionController(
                     context = requireContext(),
                     scope = viewLifecycleOwner.lifecycleScope,
@@ -94,6 +95,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
                         )
                     },
                 )
+            actionController = controller
             adapter =
                 VideoCardAdapter(
                     onClick = { card, pos ->
@@ -108,8 +110,13 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
                         openUpDetailFromVideoCard(card)
                         true
                     },
-                    actionDelegate = actionController,
+                    actionDelegate = controller,
                 )
+        } else {
+            actionController?.updateScope(
+                context = requireContext(),
+                scope = viewLifecycleOwner.lifecycleScope,
+            )
         }
         binding.recycler.adapter = adapter
         binding.recycler.setHasFixedSize(true)
@@ -488,6 +495,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         dpadGridController = null
         viewportFillMonitor?.release()
         viewportFillMonitor = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }
@@ -495,10 +503,12 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
     private suspend fun fetchVisiblePage(key: PagingKey): FetchedPage {
         val ps = 24
         var currentKey = key
+        var attempts = 0
         while (true) {
-            val rawPage = fetchRawPage(currentKey, ps)
+            attempts++
+            val rawPage = fetchRawPage(source = source, rid = rid, searchKeyword = searchKeyword, key = currentKey, ps = ps)
             val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(rawPage.items, loadedStableKeys)
-            if (visibleItems.isNotEmpty() || !rawPage.hasMore || rawPage.nextKey == currentKey || rawPage.items.isEmpty()) {
+            if (visibleItems.isNotEmpty() || !rawPage.hasMore || rawPage.nextKey == currentKey || rawPage.items.isEmpty() || attempts >= 5) {
                 return FetchedPage(
                     items = visibleItems,
                     nextKey = rawPage.nextKey,
@@ -509,74 +519,21 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         }
     }
 
-    private suspend fun fetchRawPage(
-        key: PagingKey,
-        ps: Int,
-    ): FetchedPage {
-        return when (source) {
-            SRC_RECOMMEND -> {
-                val items = BiliApi.recommend(freshIdx = key.page, ps = ps, fetchRow = key.recommendFetchRow)
-                FetchedPage(
-                    items = items,
-                    nextKey =
-                        key.copy(
-                            page = key.page + 1,
-                            recommendFetchRow = key.recommendFetchRow + items.size,
-                        ),
-                    hasMore = items.isNotEmpty(),
-                )
-            }
-
-            SRC_REGION -> {
-                val res = BiliApi.regionRankPage(rid = rid, pn = key.page, ps = ps)
-                FetchedPage(
-                    items = res.items,
-                    nextKey = key.copy(page = key.page + 1),
-                    hasMore = res.hasMore,
-                )
-            }
-
-            SRC_SEARCH -> {
-                val keyword = searchKeyword
-                if (keyword.isBlank()) {
-                    FetchedPage(
-                        items = emptyList(),
-                        nextKey = key.copy(page = key.page + 1),
-                        hasMore = false,
-                    )
-                } else {
-                    val res = BiliApi.searchVideo(keyword = keyword, page = key.page, order = "totalrank")
-                    FetchedPage(
-                        items = res.items,
-                        nextKey = key.copy(page = key.page + 1),
-                        hasMore = res.items.isNotEmpty() && (res.pages <= 0 || res.page < res.pages),
-                    )
-                }
-            }
-
-            else -> {
-                val res = BiliApi.popularPage(pn = key.page, ps = ps)
-                FetchedPage(
-                    items = res.items,
-                    nextKey = key.copy(page = key.page + 1),
-                    hasMore = res.hasMore,
-                )
-            }
-        }
-    }
-
     private fun openDetail(position: Int) {
         requireContext().openVideoDetailFromPlaybackHandle(playbackHandle(), position)
     }
 
-    private fun playbackHandle() =
-        buildPagedVideoCardPlaybackHandle(
-            source = "VideoGrid:$source/$rid",
+    private fun playbackHandle(): blbl.cat3399.feature.video.VideoCardPlaybackHandle {
+        val capturedSource = source
+        val capturedRid = rid
+        val capturedKeyword = searchKeyword
+        return buildPagedVideoCardPlaybackHandle(
+            source = "VideoGrid:$capturedSource/$capturedRid",
             cardsProvider = adapter::snapshot,
             nextCursorProvider = { paging.snapshot().nextKey },
             hasMoreProvider = { !paging.snapshot().endReached },
         ) { key ->
-            val page = fetchRawPage(key, ps = 24)
+            val page = fetchRawPage(source = capturedSource, rid = capturedRid, searchKeyword = capturedKeyword, key = key, ps = 24)
             VideoCardPlaylistPage(
                 cards = page.items,
                 nextCursor = page.nextKey,
@@ -584,8 +541,67 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
                 canAdvance = page.hasMore && page.nextKey != key && page.items.isNotEmpty(),
             )
         }
+    }
 
     companion object {
+        private suspend fun fetchRawPage(
+            source: String,
+            rid: Int,
+            searchKeyword: String,
+            key: PagingKey,
+            ps: Int,
+        ): FetchedPage {
+            return when (source) {
+                SRC_RECOMMEND -> {
+                    val items = BiliApi.recommend(freshIdx = key.page, ps = ps, fetchRow = key.recommendFetchRow)
+                    FetchedPage(
+                        items = items,
+                        nextKey =
+                            key.copy(
+                                page = key.page + 1,
+                                recommendFetchRow = key.recommendFetchRow + items.size,
+                            ),
+                        hasMore = items.isNotEmpty(),
+                    )
+                }
+
+                SRC_REGION -> {
+                    val res = BiliApi.regionRankPage(rid = rid, pn = key.page, ps = ps)
+                    FetchedPage(
+                        items = res.items,
+                        nextKey = key.copy(page = key.page + 1),
+                        hasMore = res.hasMore,
+                    )
+                }
+
+                SRC_SEARCH -> {
+                    val keyword = searchKeyword
+                    if (keyword.isBlank()) {
+                        FetchedPage(
+                            items = emptyList(),
+                            nextKey = key.copy(page = key.page + 1),
+                            hasMore = false,
+                        )
+                    } else {
+                        val res = BiliApi.searchVideo(keyword = keyword, page = key.page, order = "totalrank")
+                        FetchedPage(
+                            items = res.items,
+                            nextKey = key.copy(page = key.page + 1),
+                            hasMore = res.items.isNotEmpty() && (res.pages <= 0 || res.page < res.pages),
+                        )
+                    }
+                }
+
+                else -> {
+                    val res = BiliApi.popularPage(pn = key.page, ps = ps)
+                    FetchedPage(
+                        items = res.items,
+                        nextKey = key.copy(page = key.page + 1),
+                        hasMore = res.hasMore,
+                    )
+                }
+            }
+        }
         private const val ARG_SOURCE = "source"
         private const val ARG_RID = "rid"
         private const val ARG_SEARCH_KEYWORD = "search_keyword"

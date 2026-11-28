@@ -227,6 +227,7 @@ class CategoryFragment : Fragment(), VideoGridTabSwitchFocusHost, BackPressHandl
         pageCallback = null
         mediator?.detach()
         mediator = null
+        binding.viewPager.adapter = null
         zones = emptyList()
         _binding = null
         super.onDestroyView()

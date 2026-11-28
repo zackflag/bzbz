@@ -139,6 +139,8 @@ internal class DpadGridController(
     private var originalDefaultFocusHighlightEnabled: Boolean? = null
     private var didSuppressDefaultFocusHighlight: Boolean = false
     private var focusHighlightListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
+    private var focusHighlightObserver: ViewTreeObserver? = null
+    private var focusHighlightAttachListener: View.OnAttachStateChangeListener? = null
 
     /**
      * RecyclerView-level fallback for the brief moments when:
@@ -853,7 +855,38 @@ internal class DpadGridController(
                 }
             }
         focusHighlightListener = listener
-        runCatching { recyclerView.viewTreeObserver.addOnGlobalFocusChangeListener(listener) }
+        val vto = recyclerView.viewTreeObserver
+        focusHighlightObserver = vto
+        runCatching { if (vto.isAlive) vto.addOnGlobalFocusChangeListener(listener) }
+        if (focusHighlightAttachListener == null) {
+            val attachListener =
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        val currentVto = v.viewTreeObserver
+                        val curListener = focusHighlightListener ?: return
+                        if (focusHighlightObserver !== currentVto) {
+                            focusHighlightObserver?.takeIf { it.isAlive }?.let { oldVto ->
+                                runCatching { oldVto.removeOnGlobalFocusChangeListener(curListener) }
+                            }
+                            focusHighlightObserver = currentVto
+                            runCatching { if (currentVto.isAlive) currentVto.addOnGlobalFocusChangeListener(curListener) }
+                        }
+                    }
+
+                    override fun onViewDetachedFromWindow(v: View) {
+                        val curListener = focusHighlightListener ?: return
+                        focusHighlightObserver?.takeIf { it.isAlive }?.let { oldVto ->
+                            runCatching { oldVto.removeOnGlobalFocusChangeListener(curListener) }
+                        }
+                        if (v.viewTreeObserver.isAlive) {
+                            runCatching { v.viewTreeObserver.removeOnGlobalFocusChangeListener(curListener) }
+                        }
+                        focusHighlightObserver = null
+                    }
+                }
+            focusHighlightAttachListener = attachListener
+            recyclerView.addOnAttachStateChangeListener(attachListener)
+        }
 
         // If focus is already parked on RecyclerView when installing (edge case), suppress right away.
         if (recyclerView.isFocused) {
@@ -864,10 +897,23 @@ internal class DpadGridController(
     private fun removeDefaultFocusHighlightSuppressionHook() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
 
+        focusHighlightAttachListener?.let { attachListener ->
+            recyclerView.removeOnAttachStateChangeListener(attachListener)
+        }
+        focusHighlightAttachListener = null
+
         val listener = focusHighlightListener
         focusHighlightListener = null
+        val savedObserver = focusHighlightObserver
+        focusHighlightObserver = null
         if (listener != null) {
-            runCatching { recyclerView.viewTreeObserver.removeOnGlobalFocusChangeListener(listener) }
+            if (savedObserver != null && savedObserver.isAlive) {
+                runCatching { savedObserver.removeOnGlobalFocusChangeListener(listener) }
+            }
+            val currentObserver = recyclerView.viewTreeObserver
+            if (currentObserver.isAlive) {
+                runCatching { currentObserver.removeOnGlobalFocusChangeListener(listener) }
+            }
         }
     }
 

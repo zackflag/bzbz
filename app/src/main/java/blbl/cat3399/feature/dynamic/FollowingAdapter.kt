@@ -78,6 +78,7 @@ class FollowingAdapter(
             val primaryText = ThemeColor.resolve(ctx, MaterialR.attr.colorOnSurface, blbl.cat3399.R.color.blbl_text)
             val secondaryText = ThemeColor.resolve(ctx, android.R.attr.textColorSecondary, blbl.cat3399.R.color.blbl_text_secondary)
             if (item.isAll) {
+                ImageLoader.loadInto(binding.ivAvatar, null)
                 binding.ivAvatar.setImageResource(blbl.cat3399.R.drawable.ic_all)
                 binding.ivAvatar.imageTintList =
                     android.content.res.ColorStateList.valueOf(

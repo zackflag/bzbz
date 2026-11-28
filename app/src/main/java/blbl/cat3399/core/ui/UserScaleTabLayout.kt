@@ -88,6 +88,7 @@ class UserScaleTabLayout @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        pendingEnforce = false
         prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         super.onDetachedFromWindow()
     }

@@ -468,6 +468,7 @@ class PgcRecommendGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTa
         pendingFocusFirstCardFromContentSwitch = false
         dpadGridController?.release()
         dpadGridController = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }

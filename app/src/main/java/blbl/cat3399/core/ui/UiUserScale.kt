@@ -1,5 +1,6 @@
 package blbl.cat3399.core.ui
 
+import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
@@ -28,6 +29,15 @@ object UiUserScale {
     fun isWrapped(context: Context): Boolean = findWrappedContext(context) != null
 
     fun unwrap(context: Context): Context = findWrappedContext(context)?.originalBase ?: context
+
+    fun findActivity(context: Context): Activity? {
+        var current: Context? = unwrap(context)
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = if (current is UserScaledContext) current.originalBase else current.baseContext
+        }
+        return current as? Activity
+    }
 
     fun wrap(
         base: Context,

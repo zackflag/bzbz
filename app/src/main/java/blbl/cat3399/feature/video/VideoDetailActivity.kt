@@ -195,6 +195,9 @@ class VideoDetailActivity : BaseActivity() {
         commentsPopupHandle = null
         commentsPopupController = null
         commentsPopupImageViewerController = null
+        if (this::binding.isInitialized) {
+            binding.recycler.adapter = null
+        }
         ActivityStackLimiter.unregister(group = ACTIVITY_STACK_GROUP, activity = this)
         super.onDestroy()
     }
@@ -299,7 +302,7 @@ class VideoDetailActivity : BaseActivity() {
                         if (keyCode != KeyEvent.KEYCODE_DPAD_UP) return@setOnKeyListener false
 
                         val holder = binding.recycler.findContainingViewHolder(v) ?: return@setOnKeyListener false
-                        val pos = holder.bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: return@setOnKeyListener false
+                        val pos = holder.absoluteAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: return@setOnKeyListener false
                         if (pos <= 0) return@setOnKeyListener false
                         if (pos > spanCount) return@setOnKeyListener false
                         if (binding.recycler.canScrollVertically(-1)) return@setOnKeyListener false

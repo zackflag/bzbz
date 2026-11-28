@@ -48,6 +48,7 @@ class SearchRenderer internal constructor(
     val suggestAdapter: SearchSuggestAdapter get() = adapters.suggestAdapter
     val hotAdapter: SearchHotAdapter get() = adapters.hotAdapter
     val videoAdapter get() = adapters.videoAdapter
+    val bangumiAdapter get() = adapters.bangumiAdapter
     val mediaAdapter get() = adapters.mediaAdapter
     val liveAdapter get() = adapters.liveAdapter
     val userAdapter get() = adapters.userAdapter
@@ -585,6 +586,7 @@ class SearchRenderer internal constructor(
         keyAdapter.invalidateSizing()
         suggestAdapter.invalidateSizing()
         hotAdapter.invalidateSizing()
+        bangumiAdapter.invalidateSizing()
         mediaAdapter.invalidateSizing()
         liveAdapter.invalidateSizing()
         userAdapter.invalidateSizing()
@@ -633,6 +635,8 @@ class SearchRenderer internal constructor(
         restoreMediaFocusIfNeeded()
     }
 
+    fun isReleased(): Boolean = released
+
     fun release() {
         if (released) return
         released = true
@@ -640,6 +644,10 @@ class SearchRenderer internal constructor(
         resultsGridController = null
         suggestGridController?.release()
         suggestGridController = null
+        binding.recyclerKeys.adapter = null
+        binding.recyclerSuggest.adapter = null
+        binding.recyclerHot.adapter = null
+        binding.recyclerResults.adapter = null
     }
 
     fun isResultsVisible(): Boolean = binding.panelResults.visibility == View.VISIBLE
@@ -1022,7 +1030,7 @@ class SearchRenderer internal constructor(
     fun clearResultsForTab(index: Int) {
         when (state.tabForIndex(index)) {
             SearchTab.Video -> videoAdapter.submit(emptyList())
-            SearchTab.Bangumi -> mediaAdapter.submit(emptyList())
+            SearchTab.Bangumi -> bangumiAdapter.submit(emptyList())
             SearchTab.Media -> mediaAdapter.submit(emptyList())
             SearchTab.Live -> liveAdapter.submit(emptyList())
             SearchTab.User -> userAdapter.submit(emptyList())
@@ -1032,7 +1040,7 @@ class SearchRenderer internal constructor(
     private fun adapterForTab(index: Int): RecyclerView.Adapter<*> =
         when (state.tabForIndex(index)) {
             SearchTab.Video -> videoAdapter
-            SearchTab.Bangumi -> mediaAdapter
+            SearchTab.Bangumi -> bangumiAdapter
             SearchTab.Media -> mediaAdapter
             SearchTab.Live -> liveAdapter
             SearchTab.User -> userAdapter

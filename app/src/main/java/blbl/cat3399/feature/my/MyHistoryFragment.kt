@@ -55,6 +55,7 @@ class MyHistoryFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler 
     private val binding get() = _binding!!
 
     private lateinit var adapter: HistoryAdapter
+    private var actionController: VideoCardActionController? = null
 
     private val loadedKeys = HashSet<String>()
     private val paging = PagedGridStateMachine<BiliApi.HistoryCursor?>(initialKey = null)
@@ -395,6 +396,7 @@ class MyHistoryFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler 
         dpadGridController = null
         viewportFillMonitor?.release()
         viewportFillMonitor = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }
@@ -468,12 +470,10 @@ class MyHistoryFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler 
                 )
             val nextCursor = page.cursor
             VideoCardPlaylistPage(
-                cards = page.items.videoCards(),
+                cards = page.items.mapNotNull { (it as? HistoryEntry.Video)?.card },
                 nextCursor = nextCursor,
                 hasMore = nextCursor != null,
                 canAdvance = nextCursor != null && nextCursor != cursor && page.items.isNotEmpty(),
             )
         }
-
-    private fun List<HistoryEntry>.videoCards(): List<VideoCard> = mapNotNull { (it as? HistoryEntry.Video)?.card }
 }

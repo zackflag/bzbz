@@ -118,6 +118,7 @@ class CustomPageFragment : Fragment(), TabContentSwitchFocusHost, BackPressHandl
         pageCallback?.let { binding.viewPager.unregisterOnPageChangeCallback(it) }
         pageCallback = null
         binding.tabLayout.removeOnTabSelectedListener(tabReselectRefreshListener)
+        binding.viewPager.adapter = null
         tabs = emptyList()
         _binding = null
         super.onDestroyView()

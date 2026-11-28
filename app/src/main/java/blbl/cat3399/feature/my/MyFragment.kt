@@ -41,7 +41,7 @@ class MyFragment : Fragment(), BackPressHandler, MyNavigator, TabContentSwitchFo
     }
 
     override fun handleBackPressed(): Boolean {
-        if (childFragmentManager.popBackStackImmediate()) return true
+        if (!childFragmentManager.isStateSaved && childFragmentManager.popBackStackImmediate()) return true
         val current = childFragmentManager.findFragmentById(R.id.my_container)
         return (current as? BackPressHandler)?.handleBackPressed() == true
     }

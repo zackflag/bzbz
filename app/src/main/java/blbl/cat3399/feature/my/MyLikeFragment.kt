@@ -38,6 +38,7 @@ class MyLikeFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
     private val binding get() = _binding!!
 
     private lateinit var adapter: VideoCardAdapter
+    private var actionController: VideoCardActionController? = null
     private var initialLoadTriggered: Boolean = false
     private var requestToken: Int = 0
     private var pendingFocusFirstItemFromTabSwitch: Boolean = false
@@ -51,7 +52,7 @@ class MyLikeFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         if (!::adapter.isInitialized) {
-            val actionController =
+            val controller =
                 VideoCardActionController(
                     context = requireContext(),
                     scope = viewLifecycleOwner.lifecycleScope,
@@ -66,6 +67,7 @@ class MyLikeFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                         )
                     },
                 )
+            actionController = controller
             adapter =
                 VideoCardAdapter(
                     onClick = { card, pos ->
@@ -95,8 +97,13 @@ class MyLikeFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                         openUpDetailFromVideoCard(card)
                         true
                     },
-                    actionDelegate = actionController,
+                    actionDelegate = controller,
                 )
+        } else {
+            actionController?.updateScope(
+                context = requireContext(),
+                scope = viewLifecycleOwner.lifecycleScope,
+            )
         }
         binding.recycler.adapter = adapter
         binding.recycler.setHasFixedSize(true)
@@ -270,6 +277,7 @@ class MyLikeFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
         initialLoadTriggered = false
         dpadGridController?.release()
         dpadGridController = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }

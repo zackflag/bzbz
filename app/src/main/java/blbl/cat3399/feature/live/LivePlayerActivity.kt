@@ -153,6 +153,7 @@ class LivePlayerActivity : BaseActivity() {
         )
     }
     private var debugJob: Job? = null
+    private var loadPlayJob: Job? = null
     private var autoFailoverJob: Job? = null
     private var liveEntryReportedRoomId: Long = 0L
     private var finishOnBackKeyUp: Boolean = false
@@ -288,17 +289,7 @@ class LivePlayerActivity : BaseActivity() {
         val desiredEngineKind = session.engineKind
         val engineKind =
             if (desiredEngineKind == PlayerEngineKind.IjkPlayer && !IjkPlayerPlugin.isInstalled(this)) {
-                val status = IjkPlayerPlugin.status(this)
-                val text =
-                    if (status == IjkPlayerPlugin.InstallStatus.NeedsUpdate) {
-                        "IjkPlayer 插件需要更新，已临时使用 ExoPlayer"
-                    } else {
-                        "IjkPlayer 插件未安装，已临时使用 ExoPlayer"
-                    }
-                AppToast.showLong(this, text)
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    if (!isFinishing && !isDestroyed) recreate()
-                }
+                IjkPlayerPluginUi.ensureInstalled(this) {}
                 PlayerEngineKind.ExoPlayer
             } else {
                 desiredEngineKind
@@ -472,7 +463,12 @@ class LivePlayerActivity : BaseActivity() {
         setControlsVisible(false)
         updateDanmakuButton()
 
-        lifecycleScope.launch { loadAndPlay(initial = true) }
+        restartLoadAndPlay(initial = true)
+    }
+
+    private fun restartLoadAndPlay(initial: Boolean) {
+        loadPlayJob?.cancel()
+        loadPlayJob = lifecycleScope.launch { loadAndPlay(initial = initial) }
     }
 
     private fun prepareTransientPlaybackExit() {
@@ -490,6 +486,13 @@ class LivePlayerActivity : BaseActivity() {
         if (shouldResume) {
             engine.playWhenReady = true
         }
+    }
+
+    override fun onPause() {
+        if (!isFinishing && !isChangingConfigurations && transientPlaybackResumeRequested == null) {
+            prepareTransientPlaybackExit()
+        }
+        super.onPause()
     }
 
     override fun onResume() {
@@ -551,6 +554,8 @@ class LivePlayerActivity : BaseActivity() {
         releaseTouchGestures()
         seekHintJob?.cancel()
         debugJob?.cancel()
+        loadPlayJob?.cancel()
+        loadPlayJob?.cancel()
         autoFailoverJob?.cancel()
         autoFailoverInFlight = false
         autoHideJob?.cancel()
@@ -573,6 +578,8 @@ class LivePlayerActivity : BaseActivity() {
     override fun finish() {
         exitRequested = true
         transientPlaybackResumeRequested = null
+        loadPlayJob?.cancel()
+        loadPlayJob?.cancel()
         autoFailoverJob?.cancel()
         autoFailoverInFlight = false
         runCatching { player?.pause() }
@@ -1142,10 +1149,11 @@ class LivePlayerActivity : BaseActivity() {
         session = session.copy(highBitrateEnabled = enabled, lineOrder = 1, originFailCount = 0)
         resetPlaybackRecoveryState()
         refreshSettings()
-        lifecycleScope.launch { loadAndPlay(initial = false) }
+        restartLoadAndPlay(initial = false)
     }
 
     private fun resetPlaybackRecoveryState() {
+        loadPlayJob?.cancel()
         autoFailoverJob?.cancel()
         autoFailoverJob = null
         autoFailoverWindowStartAtMs = 0L
@@ -1564,6 +1572,7 @@ class LivePlayerActivity : BaseActivity() {
         autoFailoverSwitchCount += 1
         autoFailoverLastSwitchAtMs = nowMs
         autoFailoverInFlight = true
+        loadPlayJob?.cancel()
         autoFailoverJob?.cancel()
 
         // Stop current load attempts to avoid duplicate error callbacks while we are switching.
@@ -1638,12 +1647,13 @@ class LivePlayerActivity : BaseActivity() {
             debug.reset()
             debug.cdnHost = runCatching { Uri.parse(pickedLine.url).host?.lowercase(Locale.US) }.getOrNull()
             liveHlsDebugInfo = null
+            if (exitRequested || isFinishing || isDestroyed) return
             engine.setSource(PlaybackSource.Live(url = pickedLine.url))
             engine.prepare()
             engine.playWhenReady = true
             reportLiveRoomEntry(realRoomId)
 
-            if (initial) {
+            if (initial && !exitRequested && !isFinishing && !isDestroyed) {
                 connectDanmaku()
                 startTemporarySuperChatPreview()
                 loadInitialSuperChats(realRoomId)
@@ -1682,7 +1692,14 @@ class LivePlayerActivity : BaseActivity() {
                 onDanmaku = { ev ->
                     runOnUiThread(
                         Runnable {
-                            appendLiveDanmakuEvent(ev)
+                            appendLiveDanmakuEvents(listOf(ev))
+                        },
+                    )
+                },
+                onDanmakuBatch = { events ->
+                    runOnUiThread(
+                        Runnable {
+                            appendLiveDanmakuEvents(events)
                         },
                     )
                 },
@@ -1730,22 +1747,25 @@ class LivePlayerActivity : BaseActivity() {
         return safeMs
     }
 
-    private fun appendLiveDanmakuEvent(ev: LiveMessageClient.LiveDanmakuEvent) {
+    private fun appendLiveDanmakuEvents(events: List<LiveMessageClient.LiveDanmakuEvent>) {
+        if (events.isEmpty()) return
         if (!session.danmaku.enabled) return
         if (player == null) return
-        val timeMs = liveDanmakuAppendTimeMs()
-
-        val d =
-            Danmaku(
-                timeMs = timeMs,
-                mode = 1,
-                text = ev.text,
-                color = ev.color,
-                fontSize = 25,
-                weight = 0,
-                attr = 0,
+        val out = ArrayList<Danmaku>(events.size)
+        for (ev in events) {
+            out.add(
+                Danmaku(
+                    timeMs = liveDanmakuAppendTimeMs(),
+                    mode = 1,
+                    text = ev.text,
+                    color = ev.color,
+                    fontSize = 25,
+                    weight = 0,
+                    attr = 0,
+                ),
             )
-        binding.danmakuView.appendDanmakus(listOf(d), maxItems = 2000, alreadySorted = true)
+        }
+        binding.danmakuView.appendDanmakus(out, maxItems = 2000, alreadySorted = true)
     }
 
     private fun loadInitialSuperChats(roomId: Long) {
@@ -1882,7 +1902,7 @@ class LivePlayerActivity : BaseActivity() {
             session = session.copy(targetQn = picked, lineOrder = 1, originFailCount = 0)
             resetPlaybackRecoveryState()
             refreshSettings()
-            lifecycleScope.launch { loadAndPlay(initial = false) }
+            restartLoadAndPlay(initial = false)
         }
     }
 
@@ -1914,7 +1934,7 @@ class LivePlayerActivity : BaseActivity() {
                 }
             resetPlaybackRecoveryState()
             refreshSettings()
-            lifecycleScope.launch { loadAndPlay(initial = false) }
+            restartLoadAndPlay(initial = false)
         }
     }
 

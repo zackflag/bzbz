@@ -55,16 +55,25 @@ internal fun <Cursor> buildFreshVideoCardPlaylistContinuation(
     }
 }
 
+private const val MAX_EMPTY_CONTINUATION_PAGES = 5
+
 private suspend fun <Cursor> loadFreshVideoCardPlaylistPage(
     cursor: Cursor,
     loadedStableKeys: Set<String>,
     fetchPage: suspend (cursor: Cursor) -> VideoCardPlaylistPage<Cursor>,
 ): PlayerPlaylistAppendPage<Cursor> {
     var currentCursor = cursor
+    var attempts = 0
     while (true) {
+        attempts++
         val page = fetchPage(currentCursor)
         val visibleCards = VideoCardVisibilityFilter.filterVisibleFresh(page.cards, loadedStableKeys)
-        if (visibleCards.isNotEmpty() || !page.canAdvance) {
+        if (
+            visibleCards.isNotEmpty() ||
+            !page.canAdvance ||
+            page.nextCursor == currentCursor ||
+            attempts >= MAX_EMPTY_CONTINUATION_PAGES
+        ) {
             return PlayerPlaylistAppendPage(
                 cards = visibleCards,
                 nextCursor = page.nextCursor,

@@ -19,6 +19,7 @@ import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.ui.AppToast
 import blbl.cat3399.databinding.DialogUserInfoBinding
 import blbl.cat3399.feature.following.FollowingListActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
@@ -121,6 +122,7 @@ class UserInfoDialogFragment : DialogFragment() {
                     b.progressExp.visibility = View.GONE
                 }
             }.onFailure {
+                if (it is CancellationException) throw it
                 AppLog.w("UserInfoDialog", "load failed", it)
                 if (isAdded) {
                     _binding?.let { b ->

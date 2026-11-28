@@ -312,6 +312,7 @@ class MyBangumiFollowFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHa
         initialLoadTriggered = false
         dpadGridController?.release()
         dpadGridController = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }

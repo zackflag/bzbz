@@ -40,11 +40,16 @@ internal class SearchAdapters(
 
     val videoAdapter: VideoCardAdapter
 
+    val bangumiAdapter: BangumiFollowAdapter =
+        BangumiFollowAdapter { position, season ->
+            state.pendingRestoreMediaPos = position
+            fragment.openBangumiDetail(season = season, isDrama = false)
+        }
+
     val mediaAdapter: BangumiFollowAdapter =
         BangumiFollowAdapter { position, season ->
             state.pendingRestoreMediaPos = position
-            val isDrama = state.tabForIndex(state.currentTabIndex) == SearchTab.Media
-            fragment.openBangumiDetail(season = season, isDrama = isDrama)
+            fragment.openBangumiDetail(season = season, isDrama = true)
         }
 
     val liveAdapter: LiveRoomAdapter =

@@ -290,6 +290,7 @@ class FollowingListActivity : BaseActivity() {
                 mid
             }
         }.getOrElse {
+            if (it is CancellationException) throw it
             AppLog.w("FollowingList", "nav failed", it)
             null
         }
@@ -302,6 +303,9 @@ class FollowingListActivity : BaseActivity() {
     override fun onDestroy() {
         dpadGridController?.release()
         dpadGridController = null
+        if (this::binding.isInitialized) {
+            binding.recycler.adapter = null
+        }
         super.onDestroy()
     }
 

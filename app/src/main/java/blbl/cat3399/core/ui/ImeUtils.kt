@@ -55,8 +55,9 @@ private fun View.showImeAttempt(
     if (!isAlive()) return
 
     if (!isAttachedToWindow) {
-        postDelayedIfAlive(delayMillis = 16L, isAlive = isAlive) {
-            showImeAttempt(attemptIndex = attemptIndex, startedAtMs = startedAtMs, isAlive = isAlive)
+        val delay = SHOW_IME_RETRY_DELAYS_MS.getOrNull(attemptIndex) ?: return
+        postDelayedIfAlive(delayMillis = delay, isAlive = isAlive) {
+            showImeAttempt(attemptIndex = attemptIndex + 1, startedAtMs = startedAtMs, isAlive = isAlive)
         }
         return
     }

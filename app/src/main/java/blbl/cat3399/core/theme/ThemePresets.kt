@@ -2,10 +2,10 @@ package blbl.cat3399.core.theme
 
 import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import blbl.cat3399.R
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.AppPrefs
+import blbl.cat3399.core.ui.UiUserScale
 import blbl.cat3399.feature.live.LivePlayerActivity
 import blbl.cat3399.feature.player.PlayerActivity
 
@@ -54,12 +54,5 @@ object ThemePresets {
         }
     }
 
-    private fun Context.findActivity(): Activity? {
-        var current: Context? = this
-        while (current is ContextWrapper) {
-            if (current is Activity) return current
-            current = current.baseContext
-        }
-        return current as? Activity
-    }
+    private fun Context.findActivity(): Activity? = UiUserScale.findActivity(this)
 }

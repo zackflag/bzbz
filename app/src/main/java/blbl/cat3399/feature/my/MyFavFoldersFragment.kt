@@ -194,6 +194,7 @@ class MyFavFoldersFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandl
         initialLoadTriggered = false
         dpadGridController?.release()
         dpadGridController = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }

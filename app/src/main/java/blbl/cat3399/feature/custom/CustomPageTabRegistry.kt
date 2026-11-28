@@ -352,6 +352,7 @@ object CustomPageTabRegistry {
                     tabTitle = "动态",
                     groupKey = GROUP_DYNAMIC,
                     itemOrder = 10,
+                    requiresLogin = true,
                     createFragment = { CustomDynamicVideoFragment.newInstance() },
                 )
 

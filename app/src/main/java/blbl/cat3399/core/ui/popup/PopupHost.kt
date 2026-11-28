@@ -77,6 +77,7 @@ internal class PopupHost private constructor(
         val onRestoreFocus: (() -> Boolean)?,
         val onBackPressed: (() -> Boolean)?,
         var dismissing: Boolean = false,
+        var dismissFinalized: Boolean = false,
     )
 
     private fun blockUnderlyingFocus() {
@@ -526,6 +527,8 @@ internal class PopupHost private constructor(
         val card = root.findViewById<View>(R.id.card) ?: root
 
         fun finalizeDismiss() {
+            if (entry.dismissFinalized) return
+            entry.dismissFinalized = true
             if (modalEntry === entry) {
                 modalEntry = null
             }

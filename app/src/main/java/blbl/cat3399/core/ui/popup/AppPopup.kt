@@ -445,12 +445,13 @@ object AppPopup {
         focusIndex: Int,
     ) {
         val decor = card
-        decor.viewTreeObserver.addOnPreDrawListener(
+        val preDrawListener =
             object : ViewTreeObserver.OnPreDrawListener {
                 private var attempts: Int = 0
 
                 override fun onPreDraw(): Boolean {
-                    if (!decor.viewTreeObserver.isAlive) return true
+                    val vto = decor.viewTreeObserver
+                    if (!vto.isAlive) return true
                     attempts++
                     val ok =
                         applyDesiredListHeight(
@@ -462,13 +463,25 @@ object AppPopup {
                         )
                     if (!ok) {
                         if (attempts >= 3) {
-                            decor.viewTreeObserver.removeOnPreDrawListener(this)
+                            vto.removeOnPreDrawListener(this)
                             return true
                         }
                         return false
                     }
-                    decor.viewTreeObserver.removeOnPreDrawListener(this)
+                    vto.removeOnPreDrawListener(this)
                     return false
+                }
+            }
+        decor.viewTreeObserver.addOnPreDrawListener(preDrawListener)
+        decor.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    if (v.viewTreeObserver.isAlive) {
+                        v.viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+                    }
+                    v.removeOnAttachStateChangeListener(this)
                 }
             },
         )
@@ -523,14 +536,8 @@ object AppPopup {
     private fun dp(context: Context, value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).toInt()
 
-    private fun Context.findActivity(): ComponentActivity? {
-        var current: Context? = this
-        while (current is ContextWrapper) {
-            if (current is ComponentActivity) return current
-            current = current.baseContext
-        }
-        return current as? ComponentActivity
-    }
+    private fun Context.findActivity(): ComponentActivity? =
+        blbl.cat3399.core.ui.UiUserScale.findActivity(this) as? ComponentActivity
 
     private fun <T> runOnMainOrPost(block: () -> T): T? {
         if (Looper.myLooper() == Looper.getMainLooper()) return block()
@@ -589,11 +596,13 @@ object AppPopup {
                         KeyEvent.KEYCODE_DPAD_CENTER,
                         KeyEvent.KEYCODE_ENTER,
                         ->
-                            if (event.action == KeyEvent.ACTION_UP) {
-                                onClick()
-                                true
-                            } else {
-                                false
+                            when (event.action) {
+                                KeyEvent.ACTION_DOWN -> event.repeatCount == 0
+                                KeyEvent.ACTION_UP -> {
+                                    if (!event.isCanceled) onClick()
+                                    true
+                                }
+                                else -> false
                             }
 
                         else -> false
@@ -658,11 +667,13 @@ object AppPopup {
                         KeyEvent.KEYCODE_DPAD_CENTER,
                         KeyEvent.KEYCODE_ENTER,
                         ->
-                            if (event.action == KeyEvent.ACTION_UP) {
-                                onToggle()
-                                true
-                            } else {
-                                false
+                            when (event.action) {
+                                KeyEvent.ACTION_DOWN -> event.repeatCount == 0
+                                KeyEvent.ACTION_UP -> {
+                                    if (!event.isCanceled) onToggle()
+                                    true
+                                }
+                                else -> false
                             }
 
                         else -> false

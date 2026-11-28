@@ -70,7 +70,7 @@ class CustomMyPageHostFragment : Fragment(), MyNavigator, BackPressHandler, Refr
     }
 
     override fun handleBackPressed(): Boolean {
-        if (childFragmentManager.popBackStackImmediate()) return true
+        if (!childFragmentManager.isStateSaved && childFragmentManager.popBackStackImmediate()) return true
         val current = currentChild()
         return (current as? BackPressHandler)?.handleBackPressed() == true
     }

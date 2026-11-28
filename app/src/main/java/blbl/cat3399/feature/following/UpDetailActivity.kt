@@ -143,6 +143,9 @@ class UpDetailActivity : BaseActivity() {
         uninstallFocusListener()
         archiveGridController?.release()
         archiveGridController = null
+        if (this::binding.isInitialized) {
+            binding.recycler.adapter = null
+        }
         ActivityStackLimiter.unregister(group = ACTIVITY_STACK_GROUP, activity = this)
         super.onDestroy()
     }
@@ -695,8 +698,10 @@ class UpDetailActivity : BaseActivity() {
                 AppLog.e("UpDetail", "loadArchive failed mid=$mid page=$targetPage", t)
                 AppToast.show(this@UpDetailActivity, getString(R.string.error_load_retry))
             } finally {
-                if (token == archiveRequestToken) binding.swipeRefresh.isRefreshing = false
-                archiveIsLoadingMore = false
+                if (token == archiveRequestToken) {
+                    binding.swipeRefresh.isRefreshing = false
+                    archiveIsLoadingMore = false
+                }
             }
         }
     }
@@ -751,18 +756,6 @@ class UpDetailActivity : BaseActivity() {
         loadMoreSectionVideos(section = latest, state = state)
     }
 
-    private data class SectionArchivesParsedPage(
-        val totalCount: Int?,
-        val videos: List<VideoCard>,
-    )
-
-    private fun List<VideoCard>.withOwnerFallback(ownerFallback: String): List<VideoCard> {
-        if (ownerFallback.isBlank()) return this
-        return map { card ->
-            if (card.ownerName.isBlank()) card.copy(ownerName = ownerFallback) else card
-        }
-    }
-
     private fun VideoCollectionSection.toUpDetailSection(ownerFallback: String): UpDetailSection =
         UpDetailSection(
             kind =
@@ -775,17 +768,6 @@ class UpDetailActivity : BaseActivity() {
             totalCount = totalCount,
             videos = items.withOwnerFallback(ownerFallback),
         )
-
-    private fun sectionArchivesPage(
-        total: Int,
-        videos: List<VideoCard>,
-        ownerFallback: String,
-    ): SectionArchivesParsedPage {
-        return SectionArchivesParsedPage(
-            totalCount = total.takeIf { it > 0 },
-            videos = videos.withOwnerFallback(ownerFallback),
-        )
-    }
 
     private fun appendVideosToSectionInMemory(sectionStableId: String, videos: List<VideoCard>): UpDetailSection? {
         if (videos.isEmpty()) return null
@@ -882,7 +864,7 @@ class UpDetailActivity : BaseActivity() {
                 AppToast.show(this@UpDetailActivity, msg.ifBlank { "加载失败" })
                 sectionPendingAdvanceIndex.remove(section.stableId)
             } finally {
-                state.isLoading = false
+                if (token == seasonsSeriesRequestToken) state.isLoading = false
             }
         }
     }
@@ -931,8 +913,10 @@ class UpDetailActivity : BaseActivity() {
                         ?: t.message.orEmpty()
                 AppToast.show(this@UpDetailActivity, msg.ifBlank { "加载失败" })
             } finally {
-                if (token == seasonsSeriesRequestToken) binding.swipeRefresh.isRefreshing = false
-                seasonsSeriesIsLoadingMore = false
+                if (token == seasonsSeriesRequestToken) {
+                    binding.swipeRefresh.isRefreshing = false
+                    seasonsSeriesIsLoadingMore = false
+                }
             }
         }
     }
@@ -1157,15 +1141,16 @@ class UpDetailActivity : BaseActivity() {
         return true
     }
 
-    private fun archivePlaybackHandle() =
-        buildPagedVideoCardPlaybackHandle(
-            source = "UpDetail:$mid:archive",
+    private fun archivePlaybackHandle(): blbl.cat3399.feature.video.VideoCardPlaybackHandle {
+        val targetMid = mid
+        return buildPagedVideoCardPlaybackHandle(
+            source = "UpDetail:$targetMid:archive",
             cardsProvider = archiveAdapter::snapshot,
             nextCursorProvider = { archiveNextPage },
             hasMoreProvider = { !archiveEndReached },
         ) { pageNum ->
             val targetPage = pageNum.coerceAtLeast(1)
-            val page = BiliApi.spaceArcSearchPage(mid = mid, pn = targetPage, ps = 30)
+            val page = BiliApi.spaceArcSearchPage(mid = targetMid, pn = targetPage, ps = 30)
             VideoCardPlaylistPage(
                 cards = page.items,
                 nextCursor = targetPage + 1,
@@ -1173,6 +1158,7 @@ class UpDetailActivity : BaseActivity() {
                 canAdvance = page.hasMore && page.items.isNotEmpty(),
             )
         }
+    }
 
     private fun buildSectionPlaybackHandle(section: UpDetailSection) =
         buildVideoCardPlaybackHandle(
@@ -1188,7 +1174,11 @@ class UpDetailActivity : BaseActivity() {
     ): PlayerPlaylistContinuation? {
         val state = sectionPagingStates[section.stableId] ?: return null
         val pageSize = if (section.kind == UpDetailSectionKind.SEASON) 30 else 20
-        val ownerFallback = binding.tvName.text?.toString().orEmpty().trim()
+        val targetMid = mid
+        val sectionKind = section.kind
+        val sectionId = section.id
+        val stateTotalCount = state.totalCount
+        val targetOwnerFallback = binding.tvName.text?.toString().orEmpty().trim()
         return buildFreshVideoCardPlaylistContinuation(
             seedCards = cards,
             nextCursor = state.nextPage,
@@ -1197,27 +1187,27 @@ class UpDetailActivity : BaseActivity() {
         ) { pageNum ->
             val safePageNum = pageNum.coerceAtLeast(1)
             val parsedPage =
-                when (section.kind) {
+                when (sectionKind) {
                     UpDetailSectionKind.SEASON -> {
                         val page =
                             BiliApi.ugcSeasonArchives(
-                                mid = mid,
-                                seasonId = section.id,
+                                mid = targetMid,
+                                seasonId = sectionId,
                                 pageNum = safePageNum,
                                 pageSize = pageSize,
                                 sortReverse = false,
                             )
                         SectionArchivesParsedPage(
                             totalCount = page.totalCount,
-                            videos = page.items.withOwnerFallback(ownerFallback),
+                            videos = page.items.withOwnerFallback(targetOwnerFallback),
                         )
                     }
 
                     UpDetailSectionKind.SERIES -> {
                         val page =
                             BiliApi.seriesArchives(
-                                mid = mid,
-                                seriesId = section.id,
+                                mid = targetMid,
+                                seriesId = sectionId,
                                 pageNum = safePageNum,
                                 pageSize = pageSize,
                                 sort = "desc",
@@ -1226,11 +1216,11 @@ class UpDetailActivity : BaseActivity() {
                         sectionArchivesPage(
                             total = page.total,
                             videos = page.items,
-                            ownerFallback = ownerFallback,
+                            ownerFallback = targetOwnerFallback,
                         )
                     }
                 }
-            val totalCount = parsedPage.totalCount ?: state.totalCount
+            val totalCount = parsedPage.totalCount ?: stateTotalCount
             val hasMore =
                 totalCount?.let { safePageNum * pageSize < it }
                     ?: (parsedPage.videos.size >= pageSize)
@@ -1288,5 +1278,28 @@ class UpDetailActivity : BaseActivity() {
         const val EXTRA_SIGN: String = "sign"
         private const val ACTIVITY_STACK_GROUP: String = "player_up_flow"
         private const val ACTIVITY_STACK_MAX_DEPTH: Int = 3
+
+        private data class SectionArchivesParsedPage(
+            val totalCount: Int?,
+            val videos: List<VideoCard>,
+        )
+
+        private fun List<VideoCard>.withOwnerFallback(ownerFallback: String): List<VideoCard> {
+            if (ownerFallback.isBlank()) return this
+            return map { card ->
+                if (card.ownerName.isBlank()) card.copy(ownerName = ownerFallback) else card
+            }
+        }
+
+        private fun sectionArchivesPage(
+            total: Int,
+            videos: List<VideoCard>,
+            ownerFallback: String,
+        ): SectionArchivesParsedPage {
+            return SectionArchivesParsedPage(
+                totalCount = total.takeIf { it > 0 },
+                videos = videos.withOwnerFallback(ownerFallback),
+            )
+        }
     }
 }

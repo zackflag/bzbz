@@ -58,10 +58,12 @@ class SearchInteractor(
 
     fun loadHotAndDefault() {
         fragment.viewLifecycleOwner.lifecycleScope.launch {
-            runCatching {
+            try {
                 val hint = BiliApi.searchDefaultText()
                 state.defaultHint = hint
                 renderer.updateQueryUi()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
             }
         }
         if (state.hotKeywords.isNotEmpty()) {
@@ -69,12 +71,13 @@ class SearchInteractor(
             return
         }
         fragment.viewLifecycleOwner.lifecycleScope.launch {
-            runCatching {
+            try {
                 val hot = BiliApi.searchHot(limit = 12)
                 state.hotKeywords = hot
                 renderer.updateHotUi(hot)
-            }.onFailure {
-                AppLog.w("Search", "load hot failed", it)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                AppLog.w("Search", "load hot failed", t)
             }
         }
     }
@@ -122,22 +125,26 @@ class SearchInteractor(
         suggestJob =
             fragment.viewLifecycleOwner.lifecycleScope.launch {
                 delay(200)
-                runCatching { BiliApi.searchSuggest(term.lowercase()) }
-                    .onSuccess {
-                        state.suggestKeywords = it
-                        renderer.updateMiddleUi(historyMatches(term), extra = state.suggestKeywords)
-                    }
-                    .onFailure {
-                        AppLog.w("Search", "suggest failed term=${term.take(16)}", it)
-                        state.suggestKeywords = emptyList()
-                        renderer.updateMiddleUi(historyMatches(term), extra = state.suggestKeywords)
-                    }
+                try {
+                    val items = BiliApi.searchSuggest(term.lowercase())
+                    state.suggestKeywords = items
+                    renderer.updateMiddleUi(historyMatches(term), extra = state.suggestKeywords)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    AppLog.w("Search", "suggest failed term=${term.take(16)}", t)
+                    state.suggestKeywords = emptyList()
+                    renderer.updateMiddleUi(historyMatches(term), extra = state.suggestKeywords)
+                }
             }
     }
 
     fun performSearch() {
         val keyword = effectiveKeyword().trim()
         if (keyword.isBlank()) return
+
+        suggestJob?.cancel()
+        suggestJob = null
+        state.suggestKeywords = emptyList()
 
         // Ensure query and UI reflect the actual keyword used.
         setQuery(keyword)
@@ -328,7 +335,7 @@ class SearchInteractor(
                                 filtered.isEmpty() || (res.pages > 0 && page >= res.pages)
                             },
                             apply = { items, appliedRefresh ->
-                                if (appliedRefresh) renderer.mediaAdapter.submit(items) else renderer.mediaAdapter.append(items)
+                                if (appliedRefresh) renderer.bangumiAdapter.submit(items) else renderer.bangumiAdapter.append(items)
                             },
                         )
                     }
@@ -348,7 +355,7 @@ class SearchInteractor(
                                 filtered.isEmpty() || (res.pages > 0 && page >= res.pages)
                             },
                             apply = { items, appliedRefresh ->
-                                if (appliedRefresh) renderer.mediaAdapter.submit(items) else renderer.mediaAdapter.append(items)
+                                if (appliedRefresh) renderer.bangumiAdapter.submit(items) else renderer.bangumiAdapter.append(items)
                             },
                         )
                     }
@@ -450,17 +457,17 @@ class SearchInteractor(
 
         val applied = result.appliedOrNull() ?: return
         latestFetched ?: return
-
-        // If the user has switched tabs and started a new refresh, avoid applying side effects.
-        if (state.currentTabIndex != tabIndexAtStart || state.tabForIndex(state.currentTabIndex) != tabAtStart) return
-        if (!renderer.isResultsVisible()) return
+        if (renderer.isReleased()) return
 
         val items = applied.items
         items.forEach { loaded.add(idOf(it)) }
 
         apply(items, applied.isRefresh)
-        renderer.onResultsApplied(isRefresh = applied.isRefresh)
         state.markMemoryForTab(tabIndexAtStart)
+
+        if (state.currentTabIndex == tabIndexAtStart && state.tabForIndex(state.currentTabIndex) == tabAtStart && renderer.isResultsVisible()) {
+            renderer.onResultsApplied(isRefresh = applied.isRefresh)
+        }
     }
 
     private fun effectiveKeyword(): String {

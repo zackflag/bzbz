@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -55,6 +56,7 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
         val offset: String?,
     )
 
+    private var rootContainer: FrameLayout? = null
     private var _bindingLogin: FragmentDynamicLoginBinding? = null
     private var _binding: FragmentDynamicBinding? = null
 
@@ -88,23 +90,43 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
     private var pendingFocusFirstFeedCardAfterRefresh: Boolean = false
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
-        if (!loggedIn) {
-            _bindingLogin = FragmentDynamicLoginBinding.inflate(inflater, container, false)
-            return _bindingLogin!!.root
-        }
-        _binding = FragmentDynamicBinding.inflate(inflater, container, false)
-        return _binding!!.root
+        val root =
+            FrameLayout(requireContext()).apply {
+                layoutParams =
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+            }
+        rootContainer = root
+        return root
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        if (!loggedIn) {
-            _bindingLogin?.btnLogin?.setOnClickListener {
+        bindForCurrentLoginState()
+    }
+
+    private fun bindForCurrentLoginState() {
+        val root = rootContainer ?: return
+        val isLoggedIn = loggedIn
+        if (isLoggedIn && _binding != null) return
+        if (!isLoggedIn && _bindingLogin != null) return
+
+        cleanupCurrentBindings()
+        root.removeAllViews()
+
+        val inflater = LayoutInflater.from(requireContext())
+        if (!isLoggedIn) {
+            val loginBinding = FragmentDynamicLoginBinding.inflate(inflater, root, true)
+            _bindingLogin = loginBinding
+            loginBinding.btnLogin.setOnClickListener {
                 startActivity(Intent(requireContext(), QrLoginActivity::class.java))
             }
             return
         }
 
-        val binding = _binding ?: return
+        val binding = FragmentDynamicBinding.inflate(inflater, root, true)
+        _binding = binding
 
         followAdapter = FollowingAdapter(::onFollowingClicked)
         binding.recyclerFollowing.layoutManager = LinearLayoutManager(requireContext())
@@ -244,6 +266,21 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
         }
         binding.swipeRefresh.isRefreshing = true
         loadAll(resetFeed = true)
+    }
+
+    private fun cleanupCurrentBindings() {
+        _bindingLogin = null
+        dynamicGridController?.release()
+        dynamicGridController = null
+        followingListController?.release()
+        followingListController = null
+        _binding?.recyclerDynamic?.adapter = null
+        _binding?.recyclerFollowing?.adapter = null
+        followRequestToken++
+        requestToken++
+        isLoadingMore = false
+        followIsLoadingMore = false
+        _binding = null
     }
 
     private var baseFollowings: List<Following> = emptyList()
@@ -469,13 +506,15 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
             try {
                 if (selectedMid == FollowingAdapter.MID_ALL) {
                     var currentOffset = nextOffset
+                    var attempts = 0
                     while (true) {
+                        attempts++
                         val page = BiliApi.dynamicAllVideo(offset = currentOffset)
                         if (token != requestToken) return@launch
                         val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(page.items, loadedStableKeys)
                         nextOffset = page.nextOffset
                         endReached = nextOffset == null
-                        if (visibleItems.isNotEmpty() || endReached || nextOffset == currentOffset || page.items.isEmpty()) {
+                        if (visibleItems.isNotEmpty() || endReached || nextOffset == currentOffset || page.items.isEmpty() || attempts >= 5) {
                             visibleItems.forEach { loadedStableKeys.add(it.stableKey()) }
                             videoAdapter.append(visibleItems)
                             break
@@ -484,7 +523,9 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
                     }
                 } else {
                     var targetPage = nextPage.coerceAtLeast(1)
+                    var attempts = 0
                     while (true) {
+                        attempts++
                         val page =
                             BiliApi.spaceArcSearchPage(
                                 mid = selectedMid,
@@ -496,7 +537,7 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
                         val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(page.items, loadedStableKeys)
                         nextPage = targetPage + 1
                         endReached = !page.hasMore
-                        if (visibleItems.isNotEmpty() || endReached || page.items.isEmpty()) {
+                        if (visibleItems.isNotEmpty() || endReached || page.items.isEmpty() || attempts >= 5) {
                             visibleItems.forEach { loadedStableKeys.add(it.stableKey()) }
                             videoAdapter.append(visibleItems)
                             break
@@ -526,8 +567,10 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
                 AppLog.e("Dynamic", "load feed failed mid=$selectedMid", t)
                 context?.let { AppToast.show(it, getString(R.string.error_load_retry)) }
             } finally {
-                if (token == requestToken) _binding?.swipeRefresh?.isRefreshing = false
-                isLoadingMore = false
+                if (token == requestToken) {
+                    _binding?.swipeRefresh?.isRefreshing = false
+                    isLoadingMore = false
+                }
             }
         }
     }
@@ -578,18 +621,16 @@ class DynamicFragment : Fragment(), RefreshKeyHandler, BackPressHandler {
     }
 
     override fun onDestroyView() {
-        _bindingLogin = null
-        dynamicGridController?.release()
-        dynamicGridController = null
-        followingListController?.release()
-        followingListController = null
-        followRequestToken++
-        _binding = null
+        cleanupCurrentBindings()
+        rootContainer = null
         super.onDestroyView()
     }
 
     override fun onResume() {
         super.onResume()
+        if (loggedIn != (_binding != null)) {
+            bindForCurrentLoginState()
+        }
         (_binding?.recyclerDynamic?.layoutManager as? GridLayoutManager)?.let { lm ->
             val desired = spanCountForWidth()
             if (lm.spanCount != desired) lm.spanCount = desired

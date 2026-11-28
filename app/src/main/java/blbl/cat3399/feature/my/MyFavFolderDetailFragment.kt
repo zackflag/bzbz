@@ -44,6 +44,7 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
     private val binding get() = _binding!!
 
     private lateinit var adapter: VideoCardAdapter
+    private var actionController: VideoCardActionController? = null
     private var lastAppliedHeaderSizingScale: Float? = null
     private var baseTitleTextSizePx: Float? = null
 
@@ -65,12 +66,16 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding.btnBack.setOnClickListener { parentFragmentManager.popBackStackImmediate() }
+        binding.btnBack.setOnClickListener {
+            if (!parentFragmentManager.isStateSaved) {
+                parentFragmentManager.popBackStackImmediate()
+            }
+        }
         binding.tvTitle.text = title.ifBlank { getString(R.string.my_fav_default_title) }
         applyHeaderSizing(uiScale = UiScale.factor(requireContext()))
 
         if (!::adapter.isInitialized) {
-            val actionController =
+            val controller =
                 VideoCardActionController(
                     context = requireContext(),
                     scope = viewLifecycleOwner.lifecycleScope,
@@ -85,6 +90,7 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
                         )
                     },
                 )
+            actionController = controller
             adapter =
                 VideoCardAdapter(
                     onClick = { _, pos ->
@@ -98,8 +104,13 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
                         openUpDetailFromVideoCard(card)
                         true
                     },
-                    actionDelegate = actionController,
+                    actionDelegate = controller,
                 )
+        } else {
+            actionController?.updateScope(
+                context = requireContext(),
+                scope = viewLifecycleOwner.lifecycleScope,
+            )
         }
         binding.recycler.adapter = adapter
         binding.recycler.setHasFixedSize(true)
@@ -230,14 +241,16 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
         viewLifecycleOwner.lifecycleScope.launch {
             try {
                 var targetPage = page
+                var attempts = 0
                 var loadedPage: Pair<List<blbl.cat3399.core.model.VideoCard>, Boolean>? = null
                 while (loadedPage == null) {
+                    attempts++
                     val res = BiliApi.favFolderResources(mediaId = mediaId, pn = targetPage, ps = 20)
                     if (token != requestToken) return@launch
-                    val hasMore = res.hasMore
+                    val hasMore = res.hasMore && res.items.isNotEmpty()
                     val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(res.items, loadedStableKeys)
                     targetPage++
-                    if (visibleItems.isNotEmpty() || !hasMore) {
+                    if (visibleItems.isNotEmpty() || !hasMore || attempts >= 5) {
                         loadedPage = visibleItems to hasMore
                     }
                 }
@@ -254,9 +267,11 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
                 AppLog.e("MyFavDetail", "load failed mediaId=$mediaId", t)
                 context?.let { AppToast.show(it, getString(R.string.error_load_retry)) }
             } finally {
-                if (token == requestToken) _binding?.swipeRefresh?.isRefreshing = false
-                isLoadingMore = false
-                viewportFillMonitor?.scheduleCheck()
+                if (token == requestToken) {
+                    _binding?.swipeRefresh?.isRefreshing = false
+                    isLoadingMore = false
+                    viewportFillMonitor?.scheduleCheck()
+                }
             }
         }
     }
@@ -279,6 +294,7 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
         dpadGridController = null
         viewportFillMonitor?.release()
         viewportFillMonitor = null
+        _binding?.recycler?.adapter = null
         _binding = null
         super.onDestroyView()
     }
@@ -287,15 +303,16 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
         requireContext().openVideoDetailFromPlaybackHandle(playbackHandle(), position)
     }
 
-    private fun playbackHandle() =
-        buildPagedVideoCardPlaybackHandle(
-            source = "MyFavFolderDetail:$mediaId",
+    private fun playbackHandle(): blbl.cat3399.feature.video.VideoCardPlaybackHandle {
+        val targetMediaId = mediaId
+        return buildPagedVideoCardPlaybackHandle(
+            source = "MyFavFolderDetail:$targetMediaId",
             cardsProvider = adapter::snapshot,
             nextCursorProvider = { page },
             hasMoreProvider = { !endReached },
         ) { targetPage ->
             val pageNum = targetPage.coerceAtLeast(1)
-            val res = BiliApi.favFolderResources(mediaId = mediaId, pn = pageNum, ps = 20)
+            val res = BiliApi.favFolderResources(mediaId = targetMediaId, pn = pageNum, ps = 20)
             VideoCardPlaylistPage(
                 cards = res.items,
                 nextCursor = pageNum + 1,
@@ -303,6 +320,7 @@ class MyFavFolderDetailFragment : Fragment(), RefreshKeyHandler {
                 canAdvance = res.hasMore && res.items.isNotEmpty(),
             )
         }
+    }
 
     companion object {
         private const val ARG_MEDIA_ID = "media_id"

@@ -27,8 +27,8 @@ sealed interface VideoCardDismissBehavior {
 }
 
 class VideoCardActionController(
-    private val context: Context,
-    private val scope: CoroutineScope,
+    private var context: Context,
+    private var scope: CoroutineScope,
     private val dismissBehavior: VideoCardDismissBehavior,
     private val onOpenDetail: (VideoCard, Int) -> Unit,
     private val onOpenUp: (VideoCard) -> Unit,
@@ -36,6 +36,14 @@ class VideoCardActionController(
     private val longPressActionProvider: () -> String = { BiliClient.prefs.videoCardLongPressAction },
 ) : VideoCardActionDelegate {
     private val inFlightActionKeys = HashSet<String>()
+
+    fun updateScope(
+        context: Context,
+        scope: CoroutineScope,
+    ) {
+        this.context = context
+        this.scope = scope
+    }
 
     override fun resolveLongPressAction(
         card: VideoCard,
