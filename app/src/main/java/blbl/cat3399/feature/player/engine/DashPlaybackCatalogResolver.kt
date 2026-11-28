@@ -19,6 +19,61 @@ import java.io.InputStream
 
 /** Normalizes Web/App DASH metadata before it enters the player engine. */
 internal object DashPlaybackCatalogResolver {
+    suspend fun resolveSelectedOnly(playable: Playable.Dash): Playable.Dash {
+        val normalizedPlayable =
+            playable.copy(audioTrackInfo = normalizeAudioTrackInfo(playable.audioTrackInfo, playable.audioKind))
+        val missingVideo = normalizedPlayable.videoTrackInfo.segmentBase == null
+        val missingAudio = normalizedPlayable.audioTrackInfo.segmentBase == null
+        if (!missingVideo && !missingAudio) return normalizedPlayable
+
+        val startedAtMs = android.os.SystemClock.elapsedRealtime()
+        return coroutineScope {
+            val videoDeferred =
+                async(Dispatchers.IO) {
+                    if (!missingVideo) return@async normalizedPlayable.videoTrackInfo.segmentBase
+                    probeCandidates(
+                        candidates = normalizedPlayable.videoUrlCandidates,
+                        profile = normalizedPlayable.videoMediaRequestProfile,
+                    )
+                }
+            val audioDeferred =
+                async(Dispatchers.IO) {
+                    if (!missingAudio) return@async normalizedPlayable.audioTrackInfo.segmentBase
+                    probeCandidates(
+                        candidates = normalizedPlayable.audioUrlCandidates,
+                        profile = normalizedPlayable.audioMediaRequestProfile,
+                    )
+                }
+            val videoSegmentBase = videoDeferred.await()
+            val audioSegmentBase = audioDeferred.await()
+            val updatedVideoInfo = normalizedPlayable.videoTrackInfo.copy(segmentBase = videoSegmentBase)
+            val updatedAudioInfo = normalizedPlayable.audioTrackInfo.copy(segmentBase = audioSegmentBase)
+            val updatedRepresentations =
+                if (videoSegmentBase == null) {
+                    normalizedPlayable.videoRepresentations
+                } else {
+                    normalizedPlayable.videoRepresentations.map { rep ->
+                        if (rep.qn == normalizedPlayable.qn && rep.codecid == normalizedPlayable.codecid && rep.videoUrl == normalizedPlayable.videoUrl) {
+                            rep.copy(videoTrackInfo = rep.videoTrackInfo.copy(segmentBase = videoSegmentBase))
+                        } else {
+                            rep
+                        }
+                    }
+                }
+            AppLog.i(
+                "QualitySwitch",
+                "selected catalog normalized missingVideo=$missingVideo resolvedVideo=${videoSegmentBase != null} " +
+                    "missingAudio=$missingAudio resolvedAudio=${audioSegmentBase != null} " +
+                    "costMs=${android.os.SystemClock.elapsedRealtime() - startedAtMs}",
+            )
+            normalizedPlayable.copy(
+                videoTrackInfo = updatedVideoInfo,
+                audioTrackInfo = updatedAudioInfo,
+                videoRepresentations = updatedRepresentations,
+            )
+        }
+    }
+
     suspend fun resolve(playable: Playable.Dash): Playable.Dash {
         val normalizedPlayable =
             playable.copy(audioTrackInfo = normalizeAudioTrackInfo(playable.audioTrackInfo, playable.audioKind))

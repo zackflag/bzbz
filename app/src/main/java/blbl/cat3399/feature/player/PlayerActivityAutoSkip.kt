@@ -10,12 +10,14 @@ import blbl.cat3399.core.api.SponsorBlockApi
 import blbl.cat3399.core.api.SponsorBlockCategories
 import blbl.cat3399.core.api.video.VideoPlayResume
 import blbl.cat3399.core.api.video.VideoPlayStream
+import blbl.cat3399.core.api.video.VideoPlayerInfo
 import blbl.cat3399.core.api.video.VideoResumeTimeUnit
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import java.util.LinkedHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -56,46 +58,83 @@ internal fun PlayerActivity.updateProgressUi() {
     val bufPos = resolveSeekUiBufferedPositionMs(exo.bufferedPosition, uiPos)
 
     val uiScrubbing = scrubbing || holdScrubPreviewPosMs != null || keySeekPreviewPosMs != null
-    if (!uiScrubbing) {
-        binding.tvTime.text = "${formatHms(pos)} / ${formatHms(duration)}"
-        binding.tvSeekOsdTime.text = "${formatHms(pos)} / ${formatHms(duration)}"
+    val bottomBarVisible = binding.bottomBar.visibility == View.VISIBLE
+    val seekOsdVisible = binding.seekOsdContainer.visibility == View.VISIBLE
+    val persistentProgressVisible = binding.progressPersistentBottom.visibility == View.VISIBLE
+
+    if (!uiScrubbing && (bottomBarVisible || seekOsdVisible)) {
+        val timeText = "${formatHms(pos)} / ${formatHms(duration)}"
+        if (bottomBarVisible && binding.tvTime.text?.toString() != timeText) {
+            binding.tvTime.text = timeText
+        }
+        if (seekOsdVisible && binding.tvSeekOsdTime.text?.toString() != timeText) {
+            binding.tvSeekOsdTime.text = timeText
+        }
     }
 
     val enabled = duration > 0
-    binding.seekProgress.isEnabled = enabled
-    binding.progressPersistentBottom.isEnabled = enabled
-    binding.progressSeekOsd.isEnabled = enabled
+    if (bottomBarVisible && binding.seekProgress.isEnabled != enabled) {
+        binding.seekProgress.isEnabled = enabled
+    }
+    if (persistentProgressVisible && binding.progressPersistentBottom.isEnabled != enabled) {
+        binding.progressPersistentBottom.isEnabled = enabled
+    }
+    if (seekOsdVisible && binding.progressSeekOsd.isEnabled != enabled) {
+        binding.progressSeekOsd.isEnabled = enabled
+    }
     if (enabled) {
         val bufferedProgress =
             ((bufPos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX)
                 .toInt()
                 .coerceIn(0, PlayerActivity.SEEK_MAX)
-        binding.seekProgress.secondaryProgress = bufferedProgress
-        binding.progressSeekOsd.secondaryProgress = bufferedProgress
-
-        val actualProgress =
-            ((pos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX)
-                .toInt()
-                .coerceIn(0, PlayerActivity.SEEK_MAX)
-        if (!uiScrubbing) {
-            binding.seekProgress.progress = actualProgress
+        if (bottomBarVisible) {
+            if (binding.seekProgress.secondaryProgress != bufferedProgress) {
+                binding.seekProgress.secondaryProgress = bufferedProgress
+            }
+            val actualProgress =
+                ((pos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX)
+                    .toInt()
+                    .coerceIn(0, PlayerActivity.SEEK_MAX)
+            if (!uiScrubbing && binding.seekProgress.progress != actualProgress) {
+                binding.seekProgress.progress = actualProgress
+            }
         }
-        val pNow = ((uiPos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX).toInt().coerceIn(0, PlayerActivity.SEEK_MAX)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            binding.progressPersistentBottom.setProgress(actualProgress, true)
-        } else {
-            binding.progressPersistentBottom.progress = actualProgress
+        if (persistentProgressVisible) {
+            val actualProgress =
+                ((pos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX)
+                    .toInt()
+                    .coerceIn(0, PlayerActivity.SEEK_MAX)
+            if (binding.progressPersistentBottom.progress != actualProgress) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    binding.progressPersistentBottom.setProgress(actualProgress, true)
+                } else {
+                    binding.progressPersistentBottom.progress = actualProgress
+                }
+            }
         }
-        binding.progressSeekOsd.progress = pNow
+        if (seekOsdVisible) {
+            if (binding.progressSeekOsd.secondaryProgress != bufferedProgress) {
+                binding.progressSeekOsd.secondaryProgress = bufferedProgress
+            }
+            val pNow = ((uiPos.toDouble() / duration.toDouble()) * PlayerActivity.SEEK_MAX).toInt().coerceIn(0, PlayerActivity.SEEK_MAX)
+            if (binding.progressSeekOsd.progress != pNow) {
+                binding.progressSeekOsd.progress = pNow
+            }
+        }
     } else {
-        binding.seekProgress.secondaryProgress = 0
-        binding.progressPersistentBottom.progress = 0
-        binding.progressSeekOsd.secondaryProgress = 0
-        binding.progressSeekOsd.progress = 0
+        if (bottomBarVisible) {
+            if (binding.seekProgress.secondaryProgress != 0) binding.seekProgress.secondaryProgress = 0
+        }
+        if (persistentProgressVisible && binding.progressPersistentBottom.progress != 0) {
+            binding.progressPersistentBottom.progress = 0
+        }
+        if (seekOsdVisible) {
+            if (binding.progressSeekOsd.secondaryProgress != 0) binding.progressSeekOsd.secondaryProgress = 0
+            if (binding.progressSeekOsd.progress != 0) binding.progressSeekOsd.progress = 0
+        }
     }
     requestDanmakuSegmentsForPosition(pos, immediate = false)
-    val markerDurationMs = exo.duration.takeIf { it > 0 } ?: currentViewDurationMs ?: 0L
-    maybeUpdateAutoSkipSegmentMarkers(durationMs = markerDurationMs)
+    maybeUpdateAutoSkipSegmentMarkers(durationMs = duration)
     maybeTickAutoSkipSegments(posMs = pos)
     maybeUpdateAutoNext(posMs = pos, durationMs = duration)
     updateBufferingOverlay()
@@ -503,6 +542,7 @@ internal suspend fun PlayerActivity.resolveInitialAutoResume(
     bvid: String,
     cid: Long,
     playbackToken: Int,
+    prefetchedPlayerInfoJob: Deferred<VideoPlayerInfo?>? = null,
 ): InitialResumePosition? {
     val intentCandidate = consumeIntentResumeCandidate(cid)
     if (!BiliClient.prefs.playerAutoResumeEnabled) return null
@@ -532,9 +572,10 @@ internal suspend fun PlayerActivity.resolveInitialAutoResume(
     val playerInfo =
         try {
             withTimeout(AUTO_RESUME_FALLBACK_TIMEOUT_MS) {
-                withContext(Dispatchers.IO) {
-                    BiliApi.videoPlayerInfo(bvid = bvid, cid = cid)
-                }
+                prefetchedPlayerInfoJob?.await()
+                    ?: withContext(Dispatchers.IO) {
+                        BiliApi.videoPlayerInfo(bvid = bvid, cid = cid)
+                    }
             }
         } catch (_: TimeoutCancellationException) {
             AppLog.w(

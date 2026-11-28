@@ -7,6 +7,7 @@ import androidx.media3.common.util.UnstableApi
 import blbl.cat3399.feature.player.AudioBalanceLevel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.log10
@@ -33,6 +34,7 @@ internal class VolumeBalanceAudioProcessor(
     private var calibrationSampleCount: Long = 0L
     private var programMeanSquare: Double? = null
     private var currentGain: Float = 1.0f
+    private val pendingReset = AtomicBoolean(false)
 
     init {
         resetAdaptiveState()
@@ -42,10 +44,13 @@ internal class VolumeBalanceAudioProcessor(
         if (this.level == level) return
         this.level = level
         this.params = paramsFor(level)
-        resetAdaptiveState()
+        pendingReset.set(true)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
+        if (pendingReset.compareAndSet(true, false)) {
+            resetAdaptiveState()
+        }
         if (!inputBuffer.hasRemaining()) return
 
         val size = inputBuffer.remaining()

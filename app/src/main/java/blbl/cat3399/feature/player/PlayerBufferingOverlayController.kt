@@ -91,7 +91,16 @@ internal class PlayerBufferingOverlayController(
         }
 
         if (!isBuffering) {
-            reset()
+            if (
+                showJob != null ||
+                bufferingStateStartedAtMs != 0L ||
+                speedTrackingEnabled ||
+                overlaySuppressedUntilMs != 0L ||
+                overlayEligibleAtMs != 0L ||
+                binding.bufferingOverlay.visibility != View.GONE
+            ) {
+                reset()
+            }
             return
         }
 

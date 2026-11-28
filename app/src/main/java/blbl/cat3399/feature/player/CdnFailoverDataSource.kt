@@ -7,6 +7,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.io.IOException
+import java.io.InterruptedIOException
 
 internal enum class DebugStreamKind { VIDEO, AUDIO, MAIN }
 
@@ -42,6 +43,7 @@ internal class CdnFailoverDataSource(
     private val state: CdnFailoverState,
 ) : DataSource {
     private var upstream: DataSource? = null
+    private var openedIndex: Int = -1
     private val transferListeners = ArrayList<TransferListener>(2)
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -57,6 +59,9 @@ internal class CdnFailoverDataSource(
         val start = state.getPreferredIndex()
         var lastException: IOException? = null
         for (attempt in candidates.indices) {
+            if (Thread.currentThread().isInterrupted) {
+                throw lastException ?: InterruptedIOException("Interrupted while opening CDN candidate")
+            }
             val idx = (start + attempt) % candidates.size
             val uri = candidates[idx]
             val ds = upstreamFactory.createDataSource()
@@ -65,10 +70,14 @@ internal class CdnFailoverDataSource(
             try {
                 val openedLength = ds.open(spec)
                 upstream = ds
+                openedIndex = idx
                 state.prefer(idx)
                 return openedLength
             } catch (e: IOException) {
                 runCatching { ds.close() }
+                if (e is InterruptedIOException && Thread.currentThread().isInterrupted) {
+                    throw e
+                }
                 lastException = e
             }
         }
@@ -77,10 +86,24 @@ internal class CdnFailoverDataSource(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val ds = upstream ?: throw IllegalStateException("read() before open() (kind=${state.kind})")
-        return ds.read(buffer, offset, length)
+        return try {
+            ds.read(buffer, offset, length)
+        } catch (e: IOException) {
+            val shouldRotate =
+                state.candidates.size > 1 &&
+                    openedIndex >= 0 &&
+                    !(e is InterruptedIOException && Thread.currentThread().isInterrupted) &&
+                    !Thread.currentThread().isInterrupted
+            if (shouldRotate) {
+                state.prefer((openedIndex + 1) % state.candidates.size)
+            }
+            throw e
+        }
     }
 
     override fun getUri(): Uri? = upstream?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream?.responseHeaders ?: emptyMap()
 
     override fun close() {
         closeQuietly()
@@ -89,5 +112,6 @@ internal class CdnFailoverDataSource(
     private fun closeQuietly() {
         runCatching { upstream?.close() }
         upstream = null
+        openedIndex = -1
     }
 }

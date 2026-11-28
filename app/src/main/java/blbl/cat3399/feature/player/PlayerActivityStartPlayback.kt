@@ -7,6 +7,7 @@ import androidx.lifecycle.lifecycleScope
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.api.video.VideoDetail
 import blbl.cat3399.core.api.video.VideoPlayStream
+import blbl.cat3399.core.api.video.VideoPlayerInfo
 import blbl.cat3399.core.ui.AppToast
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.log.AppLog
@@ -366,6 +367,8 @@ internal fun PlayerActivity.startPlayback(
 
     loadJob?.cancel()
     loadJob = null
+    reloadStreamJob?.cancel()
+    reloadStreamJob = null
 
     currentBvid = safeBvid
     currentEpId = epIdExtra
@@ -523,11 +526,27 @@ internal fun PlayerActivity.startPlayback(
                             .also { trace?.log("danmakuMeta:done", "segTotal=${it.segmentTotal} segMs=${it.segmentSizeMs}") }
                     }.also(startupJobs::add)
                 val subtitleSupported = engine.capabilities.subtitlesSupported
+                val needPlayerInfoForResume = pendingSeekMs == null && BiliClient.prefs.playerAutoResumeEnabled
+                val prefetchedPlayerInfoJob =
+                    if (needPlayerInfoForResume || (subtitleSupported && session.subtitleEnabled)) {
+                        async(Dispatchers.IO) {
+                            runCatching { BiliApi.videoPlayerInfo(bvid = resolvedBvid, cid = cid) }.getOrNull()
+                        }.also(startupJobs::add)
+                    } else {
+                        null
+                    }
                 val subJob =
                     if (subtitleSupported && session.subtitleEnabled) {
                         async(Dispatchers.IO) {
                             trace?.log("subtitle:start", "reason=start_enabled")
-                            prepareSubtitleConfig(detail, resolvedBvid, cid, currentAid, trace)
+                            prepareSubtitleConfig(
+                                detail = detail,
+                                bvid = resolvedBvid,
+                                cid = cid,
+                                aid = currentAid,
+                                trace = trace,
+                                prefetchedPlayerInfo = prefetchedPlayerInfoJob?.await(),
+                            )
                                 .also { trace?.log("subtitle:done", "reason=start_enabled ok=${it != null}") }
                         }
                             .also(startupJobs::add)
@@ -550,6 +569,7 @@ internal fun PlayerActivity.startPlayback(
                             bvid = resolvedBvid,
                             cid = cid,
                             playbackToken = autoResumeToken,
+                            prefetchedPlayerInfoJob = prefetchedPlayerInfoJob,
                         )
                     } else {
                         null

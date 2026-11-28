@@ -176,6 +176,7 @@ class PlayerActivity : BaseActivity() {
         )
     }
     internal var loadJob: kotlinx.coroutines.Job? = null
+    internal var reloadStreamJob: kotlinx.coroutines.Job? = null
     internal var lastEndedActionAtMs: Long = 0L
     internal var playbackUncaughtHandler: CoroutineExceptionHandler? = null
     internal var actionLiked: Boolean = false
@@ -577,6 +578,8 @@ class PlayerActivity : BaseActivity() {
         exitCleanupReason = reason
         transientPlaybackResumeRequested = null
         decoderReleaseRequestedOnStop = false
+        reloadStreamJob?.cancel()
+        reloadStreamJob = null
         cancelPlayUrlAutoRefresh(reason = "exit_cleanup:$reason")
         trace?.log("activity:exit:request", "reason=$reason")
         exitTraceLog(
@@ -837,17 +840,7 @@ class PlayerActivity : BaseActivity() {
         val desiredEngineKind = session.engineKind
         val engineKind =
             if (desiredEngineKind == PlayerEngineKind.IjkPlayer && !IjkPlayerPlugin.isInstalled(this)) {
-                val status = IjkPlayerPlugin.status(this)
-                val text =
-                    if (status == IjkPlayerPlugin.InstallStatus.NeedsUpdate) {
-                        "IjkPlayer 插件需要更新，已临时使用 ExoPlayer"
-                    } else {
-                        "IjkPlayer 插件未安装，已临时使用 ExoPlayer"
-                    }
-                AppToast.showLong(this, text)
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    if (!isFinishing && !isDestroyed) recreate()
-                }
+                IjkPlayerPluginUi.ensureInstalled(this) {}
                 PlayerEngineKind.ExoPlayer
             } else {
                 desiredEngineKind
@@ -1847,8 +1840,8 @@ class PlayerActivity : BaseActivity() {
         resumeExpiredUrlReloadArmed = true
         resumeExpiredUrlReloadAttempted = false
         engine.playWhenReady = playWhenReadyAfterReturn
-        engine.prepare()
         if (pos > 0L) engine.seekTo(pos)
+        engine.prepare()
     }
 
     private fun consumeTransientPlaybackResumeIfNeeded() {
@@ -2633,7 +2626,17 @@ class PlayerActivity : BaseActivity() {
             if (deadlineEpochSec != null && deadlineEpochSec > 0L) {
                 val deadlineWallMs = deadlineEpochSec * 1000L
                 val refreshWallMs = deadlineWallMs - PLAYURL_AUTO_REFRESH_LEAD_MS
-                (refreshWallMs - nowWallMs).coerceAtLeast(0L)
+                val rawDelayMs = refreshWallMs - nowWallMs
+                if (rawDelayMs <= 0L) {
+                    val durationMs = currentViewDurationMs
+                    if (durationMs != null && durationMs >= PLAYURL_AUTO_REFRESH_FALLBACK_MIN_DURATION_MS) {
+                        PLAYURL_AUTO_REFRESH_FALLBACK_DELAY_MS
+                    } else {
+                        PLAYURL_AUTO_REFRESH_MIN_RELOAD_INTERVAL_MS
+                    }
+                } else {
+                    rawDelayMs
+                }
             } else {
                 val durationMs = currentViewDurationMs
                 if (durationMs != null && durationMs >= PLAYURL_AUTO_REFRESH_FALLBACK_MIN_DURATION_MS) {
@@ -2965,10 +2968,15 @@ class PlayerActivity : BaseActivity() {
                         isDolbyVision = pickedIsDolbyVision,
                         videoRepresentations = videoRepresentations,
                     )
-                    return if (session.seamlessQualitySwitchEnabled) {
-                        DashPlaybackCatalogResolver.resolve(playable)
-                    } else {
-                        playable
+                    return when (player?.kind) {
+                        PlayerEngineKind.ExoPlayer ->
+                            if (session.seamlessQualitySwitchEnabled) {
+                                DashPlaybackCatalogResolver.resolve(playable)
+                            } else {
+                                playable
+                            }
+                        PlayerEngineKind.IjkPlayer -> DashPlaybackCatalogResolver.resolveSelectedOnly(playable)
+                        null -> playable
                     }
                 }
             }
@@ -3023,69 +3031,6 @@ class PlayerActivity : BaseActivity() {
         error("No playable url in playurl response")
     }
 
-    internal fun createCdnFactory(kind: DebugStreamKind, urlCandidates: List<String>? = null): DataSource.Factory {
-        val listener =
-            object : TransferListener {
-                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
-
-                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
-                    val host = dataSpec.uri.host?.trim().orEmpty()
-                    if (host.isBlank()) return
-                    when (kind) {
-                        DebugStreamKind.VIDEO -> debug.videoTransferHost = host
-                        DebugStreamKind.AUDIO -> debug.audioTransferHost = host
-                        DebugStreamKind.MAIN -> debug.videoTransferHost = host
-                    }
-                }
-
-                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {}
-
-                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
-            }
-
-        val upstream = OkHttpDataSource.Factory(BiliClient.cdnOkHttp).setTransferListener(listener)
-        val uris =
-            urlCandidates
-                .orEmpty()
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .map { Uri.parse(it) }
-        if (uris.size <= 1) return upstream
-        return CdnFailoverDataSourceFactory(upstreamFactory = upstream, state = CdnFailoverState(kind = kind, candidates = uris))
-    }
-
-    internal fun buildMerged(
-        videoFactory: DataSource.Factory,
-        audioFactory: DataSource.Factory,
-        videoUrl: String,
-        audioUrl: String,
-        subtitle: MediaItem.SubtitleConfiguration?,
-    ): MediaSource {
-        val subs = listOfNotNull(subtitle)
-        val videoSource =
-            DefaultMediaSourceFactory(DefaultDataSource.Factory(this, videoFactory))
-                .createMediaSource(
-                    MediaItem.Builder().setUri(Uri.parse(videoUrl)).setSubtitleConfigurations(subs).build(),
-                )
-        val audioSource =
-            DefaultMediaSourceFactory(DefaultDataSource.Factory(this, audioFactory))
-                .createMediaSource(
-                    MediaItem.Builder().setUri(Uri.parse(audioUrl)).build(),
-                )
-        return MergingMediaSource(videoSource, audioSource)
-    }
-
-    internal fun buildProgressive(factory: DataSource.Factory, url: String, subtitle: MediaItem.SubtitleConfiguration?): MediaSource {
-        val subs = listOfNotNull(subtitle)
-        val item =
-            MediaItem.Builder()
-                .setUri(Uri.parse(url))
-                .setSubtitleConfigurations(subs)
-                .build()
-        return DefaultMediaSourceFactory(DefaultDataSource.Factory(this, factory)).createMediaSource(item)
-    }
-
     internal fun reloadStream(
         keepPosition: Boolean,
         resetConstraints: Boolean = true,
@@ -3099,6 +3044,7 @@ class PlayerActivity : BaseActivity() {
             }
             return
         }
+        if (isPlayerTeardownInProgress()) return
         val engine = player ?: return
         val cid = currentCid
         val bvid = currentBvid
@@ -3110,107 +3056,122 @@ class PlayerActivity : BaseActivity() {
             "reload start reason=$reason keepPosition=$keepPosition resetConstraints=$resetConstraints autoPlay=$autoPlay " +
                 "savedPos=$pos currentQn=${session.actualQn} targetQn=${session.targetQn} seamlessSource=${engine.isSeamlessQualitySource}",
         )
-        lifecycleScope.launch {
-            try {
-                val (qn, fnval) = playUrlParamsForSession()
-                if (resetConstraints) {
-                    playbackConstraints = PlaybackConstraints()
-                    decodeFallbackAttemptCount = 0
-                    lastPickedDash = null
-                }
-                val (playStream, playable) =
-                    loadPlayableWithTryLookFallback(
-                        bvid = bvid,
-                        aid = currentAid,
-                        cid = cid,
-                        epId = currentEpId,
-                        qn = qn,
-                        fnval = fnval,
-                        constraints = playbackConstraints,
+        reloadStreamJob?.cancel()
+        reloadStreamJob =
+            lifecycleScope.launch {
+                try {
+                    val (qn, fnval) = playUrlParamsForSession()
+                    if (resetConstraints) {
+                        playbackConstraints = PlaybackConstraints()
+                        decodeFallbackAttemptCount = 0
+                        lastPickedDash = null
+                    }
+                    val (playStream, playable) =
+                        loadPlayableWithTryLookFallback(
+                            bvid = bvid,
+                            aid = currentAid,
+                            cid = cid,
+                            epId = currentEpId,
+                            qn = qn,
+                            fnval = fnval,
+                            constraints = playbackConstraints,
+                        )
+                    if (isPlayerTeardownInProgress() || player !== engine || currentCid != cid || currentBvid != bvid) {
+                        return@launch
+                    }
+                    val positionBeforeCommit = engine.currentPosition.coerceAtLeast(0L)
+                    val commitPosition =
+                        if (!keepPosition) {
+                            null
+                        } else if (positionBeforeCommit > 0L) {
+                            positionBeforeCommit
+                        } else {
+                            pos.coerceAtLeast(0L)
+                        }
+                    AppLog.i(
+                        "QualitySwitch",
+                        "reload fetched reason=$reason costMs=${SystemClock.elapsedRealtime() - reloadStartedAtMs} " +
+                            "savedPos=$pos positionBeforeCommit=$positionBeforeCommit driftMs=${positionBeforeCommit - pos} " +
+                            "picked=${playable.javaClass.simpleName} pickedQn=${when (playable) { is Playable.Dash -> playable.qn; is Playable.VideoOnly -> playable.qn; is Playable.Progressive -> -1 }}",
                     )
-                val positionBeforeCommit = engine.currentPosition
-                AppLog.i(
-                    "QualitySwitch",
-                    "reload fetched reason=$reason costMs=${SystemClock.elapsedRealtime() - reloadStartedAtMs} " +
-                        "savedPos=$pos positionBeforeCommit=$positionBeforeCommit driftMs=${positionBeforeCommit - pos} " +
-                        "picked=${playable.javaClass.simpleName} pickedQn=${when (playable) { is Playable.Dash -> playable.qn; is Playable.VideoOnly -> playable.qn; is Playable.Progressive -> -1 }}",
-                )
-                playStream.durationMs?.let { currentViewDurationMs = it }
-                showRiskControlBypassHintIfNeeded(playStream)
-                lastAvailableQns = parseDashVideoQnList(playStream)
-                lastAvailableAudioIds = parseDashAudioIdList(playStream, constraints = playbackConstraints)
-                logPlayUrlTrackSummary(source = "reload", stream = playStream, constraints = playbackConstraints)
-                if (engine.kind == PlayerEngineKind.IjkPlayer && playable !is Playable.Dash) {
-                    AppToast.showLong(this@PlayerActivity, "IjkPlayer 内核仅支持 DASH（音视频分离）流，请切回 ExoPlayer")
-                    return@launch
-                }
-                when (playable) {
-                    is Playable.Dash -> {
-                        lastPickedDash = playable
-                        debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
-                        logPickedPlayable(source = "reload", playable = playable)
-                        engine.setSource(
-                            PlaybackSource.Vod(
-                                playable = playable,
-                                subtitle = subtitleConfig,
-                                durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
-                                seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
-                            ),
-                        )
-                        applyResolutionFallbackIfNeeded(requestedQn = session.targetQn, actualQn = playable.qn)
-                        applyAudioFallbackIfNeeded(requestedAudioId = session.targetAudioId, actualAudioId = playable.audioId)
+                    playStream.durationMs?.let { currentViewDurationMs = it }
+                    showRiskControlBypassHintIfNeeded(playStream)
+                    lastAvailableQns = parseDashVideoQnList(playStream)
+                    lastAvailableAudioIds = parseDashAudioIdList(playStream, constraints = playbackConstraints)
+                    logPlayUrlTrackSummary(source = "reload", stream = playStream, constraints = playbackConstraints)
+                    if (engine.kind == PlayerEngineKind.IjkPlayer && playable !is Playable.Dash) {
+                        AppToast.showLong(this@PlayerActivity, "IjkPlayer 内核仅支持 DASH（音视频分离）流，请切回 ExoPlayer")
+                        return@launch
                     }
-                    is Playable.VideoOnly -> {
-                        lastPickedDash = null
-                        session = session.copy(actualAudioId = 0)
-                        (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
-                        debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
-                        logPickedPlayable(source = "reload", playable = playable)
-                        engine.setSource(
-                            PlaybackSource.Vod(
-                                playable = playable,
-                                subtitle = subtitleConfig,
-                                durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
-                                seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
-                            ),
-                        )
-                        applyResolutionFallbackIfNeeded(requestedQn = session.targetQn, actualQn = playable.qn)
+                    when (playable) {
+                        is Playable.Dash -> {
+                            lastPickedDash = playable
+                            debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
+                            logPickedPlayable(source = "reload", playable = playable)
+                            engine.setSource(
+                                PlaybackSource.Vod(
+                                    playable = playable,
+                                    subtitle = subtitleConfig,
+                                    durationMs = currentViewDurationMs,
+                                    initialPositionMs = commitPosition,
+                                    seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
+                                ),
+                            )
+                            applyResolutionFallbackIfNeeded(requestedQn = session.targetQn, actualQn = playable.qn)
+                            applyAudioFallbackIfNeeded(requestedAudioId = session.targetAudioId, actualAudioId = playable.audioId)
+                        }
+                        is Playable.VideoOnly -> {
+                            lastPickedDash = null
+                            session = session.copy(actualAudioId = 0)
+                            (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
+                            debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
+                            logPickedPlayable(source = "reload", playable = playable)
+                            engine.setSource(
+                                PlaybackSource.Vod(
+                                    playable = playable,
+                                    subtitle = subtitleConfig,
+                                    durationMs = currentViewDurationMs,
+                                    initialPositionMs = commitPosition,
+                                    seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
+                                ),
+                            )
+                            applyResolutionFallbackIfNeeded(requestedQn = session.targetQn, actualQn = playable.qn)
+                        }
+                        is Playable.Progressive -> {
+                            lastPickedDash = null
+                            session = session.copy(actualAudioId = 0)
+                            (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
+                            debug.cdnHost = runCatching { Uri.parse(playable.url).host }.getOrNull()
+                            logPickedPlayable(source = "reload", playable = playable)
+                            engine.setSource(
+                                PlaybackSource.Vod(
+                                    playable = playable,
+                                    subtitle = subtitleConfig,
+                                    durationMs = currentViewDurationMs,
+                                    initialPositionMs = commitPosition,
+                                    seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
+                                ),
+                            )
+                        }
                     }
-                    is Playable.Progressive -> {
-                        lastPickedDash = null
-                        session = session.copy(actualAudioId = 0)
-                        (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
-                        debug.cdnHost = runCatching { Uri.parse(playable.url).host }.getOrNull()
-                        logPickedPlayable(source = "reload", playable = playable)
-                        engine.setSource(
-                            PlaybackSource.Vod(
-                                playable = playable,
-                                subtitle = subtitleConfig,
-                                durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
-                                seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
-                            ),
-                        )
+                    schedulePlayUrlAutoRefresh(playable, reason = "reload_stream")
+                    AppLog.i(
+                        "QualitySwitch",
+                        "reload commit reason=$reason seekTarget=${commitPosition ?: -1L} positionBeforePrepare=${engine.currentPosition} " +
+                            "seamlessSource=${engine.isSeamlessQualitySource}",
+                    )
+                    engine.prepare()
+                    (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
+                    engine.playWhenReady = autoPlay
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.e("Player", "reloadStream failed", t)
+                    if (!handlePlayUrlErrorIfNeeded(t)) {
+                        AppToast.show(this@PlayerActivity, "切换失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}")
                     }
-                }
-                schedulePlayUrlAutoRefresh(playable, reason = "reload_stream")
-                AppLog.i(
-                    "QualitySwitch",
-                    "reload commit reason=$reason seekTarget=${if (keepPosition) pos else -1L} positionBeforePrepare=${engine.currentPosition} " +
-                        "seamlessSource=${engine.isSeamlessQualitySource}",
-                )
-                engine.prepare()
-                (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
-                engine.playWhenReady = autoPlay
-            } catch (t: Throwable) {
-                AppLog.e("Player", "reloadStream failed", t)
-                if (!handlePlayUrlErrorIfNeeded(t)) {
-                    AppToast.show(this@PlayerActivity, "切换失败：${t.message?.takeIf { it.isNotBlank() } ?: "未知错误"}")
                 }
             }
-        }
     }
 
     internal suspend fun prepareSubtitleConfig(
@@ -3219,9 +3180,10 @@ class PlayerActivity : BaseActivity() {
         cid: Long,
         aid: Long?,
         trace: PlaybackTrace?,
+        prefetchedPlayerInfo: blbl.cat3399.core.api.video.VideoPlayerInfo? = null,
     ): MediaItem.SubtitleConfiguration? {
         trace?.log("subtitle:items:start")
-        val items = fetchSubtitleItems(detail, bvid, cid, aid, trace)
+        val items = fetchSubtitleItems(detail, bvid, cid, aid, trace, prefetchedPlayerInfo = prefetchedPlayerInfo)
         trace?.log("subtitle:items:done", "count=${items.size}")
         subtitleItems = items
         val chosen = pickSubtitleItem(items) ?: return null
@@ -3259,9 +3221,10 @@ class PlayerActivity : BaseActivity() {
         cid: Long,
         aid: Long?,
         trace: PlaybackTrace?,
+        prefetchedPlayerInfo: blbl.cat3399.core.api.video.VideoPlayerInfo? = null,
     ): List<SubtitleItem> {
         trace?.log("subtitle:videoPlayerInfo:start")
-        val playerInfo = runCatching { BiliApi.videoPlayerInfo(bvid = bvid, cid = cid) }.getOrNull()
+        val playerInfo = prefetchedPlayerInfo ?: runCatching { BiliApi.videoPlayerInfo(bvid = bvid, cid = cid) }.getOrNull()
         trace?.log("subtitle:videoPlayerInfo:done", "ok=${playerInfo != null}")
         val playerSubtitles = playerInfo?.subtitles.orEmpty()
         if (playerSubtitles.isEmpty()) {
@@ -3426,7 +3389,9 @@ class PlayerActivity : BaseActivity() {
         }
         val now = SystemClock.uptimeMillis()
         if (!immediate && now - lastDanmakuPrefetchAtMs < DANMAKU_PREFETCH_INTERVAL_MS) {
-//            if (debug) AppLog.d("Player", "danmaku prefetch skipped: interval")
+            return
+        }
+        if (!immediate && danmakuLoadJob?.isActive == true) {
             return
         }
         lastDanmakuPrefetchAtMs = now

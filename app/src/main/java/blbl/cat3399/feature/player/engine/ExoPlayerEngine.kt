@@ -2,6 +2,7 @@
 
 package blbl.cat3399.feature.player.engine
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
@@ -76,15 +77,26 @@ internal class ExoPlayerEngine(
     audioBalanceLevel: AudioBalanceLevel = AudioBalanceLevel.Off,
 ) : BlblPlayerEngine {
     private val appContext: Context = context.applicationContext
-    private val seamlessManifestFile: File = File(appContext.cacheDir, "blbl_seamless_dash_${System.identityHashCode(this)}.mpd")
+    private var seamlessManifestSeq: Int = 0
+    private var seamlessManifestFile: File? = null
 
     private val volumeBalanceProcessor = VolumeBalanceAudioProcessor(level = audioBalanceLevel)
     private val loadControl: DefaultLoadControl =
-        DefaultLoadControl.Builder()
-            // Keep roughly one forward buffer window behind the playhead so in-buffer seek
-            // does not immediately discard media that was already fetched.
-            .setBackBuffer(DefaultLoadControl.DEFAULT_MAX_BUFFER_MS, true)
-            .build()
+        run {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memClassMb = am?.memoryClass ?: 256
+            val backBufferMs = if (memClassMb <= 256) 10_000 else 15_000
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    20_000,
+                    DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                )
+                // Cap back-buffer so 4K/high-bitrate streams don't exhaust DefaultAllocator and starve forward buffer.
+                .setBackBuffer(backBufferMs, true)
+                .build()
+        }
     private val liveHlsPlaylistParserFactory: HlsPlaylistParserFactory =
         ExtXStartStrippingHlsPlaylistParserFactory(onPlaylistParsed = onLiveHlsDebugInfo)
     private val seamlessQualityController = SeamlessQualitySelectionController()
@@ -181,6 +193,7 @@ internal class ExoPlayerEngine(
                 "QualitySwitch",
                 "controller request qn=$qn codecid=$activeCodecid pos=${exoPlayer.currentPosition} buffered=${exoPlayer.bufferedPosition}",
             )
+            applyPendingSeamlessVideoOverride(exoPlayer.currentTracks)
             return true
         }
         AppLog.i(
@@ -391,6 +404,13 @@ internal class ExoPlayerEngine(
 
     override fun release() {
         exoPlayer.release()
+        cleanupSeamlessManifestFile()
+    }
+
+    private fun cleanupSeamlessManifestFile() {
+        val old = seamlessManifestFile ?: return
+        seamlessManifestFile = null
+        runCatching { old.delete() }
     }
 
     override fun addListener(listener: BlblPlayerEngine.Listener) {
@@ -510,10 +530,13 @@ internal class ExoPlayerEngine(
             )
         val dataSourceFactory = DefaultDataSource.Factory(appContext, routedHttpFactory)
         val mpd = DashMpdGenerator.buildAdaptiveOnDemandMpd(dash = dash, durationMs = durationMs)
-        seamlessManifestFile.writeText(mpd, Charsets.UTF_8)
+        val previousManifest = seamlessManifestFile
+        val nextManifest = File(appContext.cacheDir, "blbl_seamless_dash_${System.identityHashCode(this)}_${++seamlessManifestSeq}.mpd")
+        nextManifest.writeText(mpd, Charsets.UTF_8)
+        seamlessManifestFile = nextManifest
         val item =
             MediaItem.Builder()
-                .setUri(Uri.fromFile(seamlessManifestFile))
+                .setUri(Uri.fromFile(nextManifest))
                 .setMimeType(MimeTypes.APPLICATION_MPD)
                 .setSubtitleConfigurations(listOfNotNull(subtitle))
                 .build()
@@ -527,6 +550,9 @@ internal class ExoPlayerEngine(
             mediaSource = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item),
             initialPositionMs = initialPositionMs,
         )
+        if (previousManifest != null && previousManifest != nextManifest) {
+            runCatching { previousManifest.delete() }
+        }
         seamlessQualitySource = true
         seamlessAvailableQns = videos.mapTo(LinkedHashSet()) { it.qn }
         seamlessAvailableTracks = videos.mapTo(LinkedHashSet()) { it.qn to it.codecid }
@@ -545,7 +571,24 @@ internal class ExoPlayerEngine(
         val targetQn = pendingSeamlessQn ?: return
         if (!seamlessQualitySource) return
         val activeCodecid = currentSeamlessCodecid
-        if (activeCodecid != null && (targetQn to activeCodecid) in seamlessAvailableTracks) {
+
+        val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        val selectedGroupCodecid =
+            videoGroups
+                .firstOrNull { it.isSelected }
+                ?.let { selectedGroup ->
+                    (0 until selectedGroup.length)
+                        .asSequence()
+                        .mapNotNull { idx -> DashMpdGenerator.parseVideoRepresentationId(selectedGroup.getTrackFormat(idx).id)?.second }
+                        .firstOrNull()
+                }
+
+        if (
+            activeCodecid != null &&
+            (targetQn to activeCodecid) in seamlessAvailableTracks &&
+            !isVideoTrackKnownUnsupported(qn = targetQn, codecid = activeCodecid) &&
+            selectedGroupCodecid == activeCodecid
+        ) {
             AppLog.i("QualitySwitch", "controller keeps sample stream qn=$targetQn codecid=$activeCodecid")
             return
         }
@@ -558,8 +601,7 @@ internal class ExoPlayerEngine(
         )
 
         val candidates = ArrayList<Candidate>()
-        tracks.groups.forEach { group ->
-            if (group.type != C.TRACK_TYPE_VIDEO) return@forEach
+        videoGroups.forEach { group ->
             for (trackIndex in 0 until group.length) {
                 val (qn, codecid) = DashMpdGenerator.parseVideoRepresentationId(group.getTrackFormat(trackIndex).id) ?: continue
                 if (qn == targetQn && group.isTrackSupported(trackIndex)) {
@@ -568,21 +610,31 @@ internal class ExoPlayerEngine(
             }
         }
         val candidate =
-            candidates.firstOrNull { it.codecid == currentSeamlessCodecid }
+            candidates.firstOrNull { it.codecid == activeCodecid }
                 ?: candidates.firstOrNull()
                 ?: run {
                     AppLog.w(
                         "QualitySwitch",
-                        "override missing targetQn=$targetQn currentCodec=$currentSeamlessCodecid ${describeVideoTracks(tracks)}",
+                        "override missing targetQn=$targetQn currentCodec=$activeCodecid ${describeVideoTracks(tracks)}",
                     )
                     return
                 }
-        if (appliedSeamlessQn == candidate.qn && appliedSeamlessCodecid == candidate.codecid) {
+        val supportedIndicesInGroup =
+            (0 until candidate.group.length).filter { idx -> candidate.group.isTrackSupported(idx) }
+        val overrideIndices =
+            if (supportedIndicesInGroup.isNotEmpty()) supportedIndicesInGroup else listOf(candidate.trackIndex)
+        if (
+            appliedSeamlessQn == candidate.qn &&
+            appliedSeamlessCodecid == candidate.codecid &&
+            selectedGroupCodecid == candidate.codecid
+        ) {
             AppLog.i("QualitySwitch", "override unchanged qn=${candidate.qn} codecid=${candidate.codecid}")
             return
         }
 
-        val override = TrackSelectionOverride(candidate.group.mediaTrackGroup, listOf(candidate.trackIndex))
+        currentSeamlessCodecid = candidate.codecid
+        seamlessQualityController.setTarget(candidate.qn, candidate.codecid)
+        val override = TrackSelectionOverride(candidate.group.mediaTrackGroup, overrideIndices)
         exoPlayer.trackSelectionParameters =
             exoPlayer.trackSelectionParameters
                 .buildUpon()
@@ -592,7 +644,7 @@ internal class ExoPlayerEngine(
         appliedSeamlessCodecid = candidate.codecid
         AppLog.i(
             "QualitySwitch",
-            "override applied qn=${candidate.qn} codecid=${candidate.codecid} trackIndex=${candidate.trackIndex} " +
+            "override applied qn=${candidate.qn} codecid=${candidate.codecid} groupTracks=${overrideIndices.size} " +
                 "pos=${exoPlayer.currentPosition} buffered=${exoPlayer.bufferedPosition} state=${exoPlayer.playbackState}",
         )
     }
@@ -714,6 +766,8 @@ private class RoutedHttpDataSource(
     }
 
     override fun getUri(): Uri? = upstream?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream?.responseHeaders ?: emptyMap()
 
     override fun close() {
         runCatching { upstream?.close() }

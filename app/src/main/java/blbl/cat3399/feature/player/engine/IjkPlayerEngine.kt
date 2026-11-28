@@ -42,6 +42,7 @@ internal class IjkPlayerEngine(
 
     private var source: PlaybackSource? = null
     private var nativeHttpEventCount: Int = 0
+    private val createdMpdFiles = LinkedHashSet<File>()
 
     override val kind: PlayerEngineKind = PlayerEngineKind.IjkPlayer
     override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = false)
@@ -101,6 +102,7 @@ internal class IjkPlayerEngine(
         }
 
     override fun setVideoSurface(surface: Surface?) {
+        if (videoSurface === surface) return
         val hadSurface = videoSurface != null
         videoSurface = surface
         val p = ijk ?: return
@@ -205,7 +207,7 @@ internal class IjkPlayerEngine(
         clearVisibleSeekPosition()
         updateState(Player.STATE_IDLE)
 
-        applyCommonOptions(p)
+        applyCommonOptions(p, isLive = dataSource is PlaybackSource.Live)
         runCatching { p.setSurface(videoSurface) }
         runCatching { p.setLooping(repeatModeInternal == Player.REPEAT_MODE_ONE) }
         runCatching { p.setSpeed(playbackSpeedInternal) }
@@ -343,6 +345,13 @@ internal class IjkPlayerEngine(
             runCatching { p.resetListeners() }
             runCatching { p.release() }
         }
+        cleanupCreatedMpdFiles()
+    }
+
+    private fun cleanupCreatedMpdFiles() {
+        val files = createdMpdFiles.toList()
+        createdMpdFiles.clear()
+        files.forEach { file -> runCatching { file.delete() } }
     }
 
     override fun addListener(listener: BlblPlayerEngine.Listener) {
@@ -553,7 +562,7 @@ internal class IjkPlayerEngine(
         }
     }
 
-    private fun applyCommonOptions(p: IjkMediaPlayer) {
+    private fun applyCommonOptions(p: IjkMediaPlayer, isLive: Boolean) {
         // Playback flags.
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1L) }
@@ -561,14 +570,40 @@ internal class IjkPlayerEngine(
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "async-init-decoder", 1L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "opensles", 0L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "max-fps", 60L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0L) }
-        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L) }
+        // Disable accurate seek by default to avoid decoding all frames from the preceding keyframe on resume/seek.
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 0L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "seek-at-start", 0L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "fpsprobesize", 0L) }
+
+        if (isLive) {
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "probesize", 256L * 1024L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "analyzeduration", 300_000L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "fflags", "nobuffer") }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 0L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "infbuf", 1L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect_at_eof", 1L) }
+        } else {
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "probesize", 512L * 1024L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "analyzeduration", 500_000L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "infbuf", 0L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "first-high-water-mark-ms", 100L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "next-high-water-mark-ms", 1000L) }
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "last-high-water-mark-ms", 5000L) }
+        }
+
         // Network flags.
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "http_persistent", 1L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "multiple_requests", 1L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "dns_cache_clear", 1L) }
         runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L) }
-        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 20_000_000L) } // us
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect_streamed", 1L) }
+        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 10_000_000L) } // us
         // Allow local MPD (`file://`) to reference remote segments (`http(s)://`).
         runCatching {
             p.setOption(
@@ -640,10 +675,9 @@ internal class IjkPlayerEngine(
         headers.referer?.let { referer ->
             runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "referer", referer) }
         }
-        headers.cookie?.let { cookie ->
-            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "cookies", cookie) }
+        if (headers.headersString.isNotBlank()) {
+            runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "headers", headers.headersString) }
         }
-        runCatching { p.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "headers", headers.headersString) }
 
         if (BuildConfig.DEBUG) {
             AppLog.i(
@@ -759,6 +793,7 @@ internal class IjkPlayerEngine(
         val name = "blbl_dash_${md5Hex(key)}.mpd"
         val file = File(appContext.cacheDir, name)
         file.writeText(mpd, Charsets.UTF_8)
+        createdMpdFiles.add(file)
         return file
     }
 
@@ -821,9 +856,8 @@ internal object IjkHttpHeaderBuilder {
         val referer = "https://www.bilibili.com/"
         val cookie = BiliClient.cookies.cookieHeaderFor(urlForCookie)?.trim().takeIf { !it.isNullOrBlank() }
 
-        // NOTE:
-        // - Keep User-Agent in `user_agent` option (not in custom headers) to avoid duplicates.
-        // - Keep Referer in custom headers for old cores, and also set `referer` explicitly for patched dashdec.
+        // Pass `Referer` via FFmpeg's `referer` option (avoid duplicate Referer header in `headersString`),
+        // and pass raw `Cookie:` inside `headersString` because FFmpeg's `cookies` option expects Set-Cookie syntax.
         return IjkHttpHeaders(
             mediaRequestProfile = VideoMediaRequestProfile.WEB,
             userAgent = userAgent,
@@ -831,7 +865,9 @@ internal object IjkHttpHeaderBuilder {
             cookie = cookie,
             headersString =
                 buildString {
-                    append("Referer: ").append(referer).append("\r\n")
+                    if (cookie != null) {
+                        append("Cookie: ").append(cookie).append("\r\n")
+                    }
                     append("Accept-Encoding: identity\r\n")
                 },
         )
