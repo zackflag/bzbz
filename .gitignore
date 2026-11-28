@@ -18,3 +18,11 @@ local.properties
 keystore/
 docs/
 libs/
+*.aab
+*.jks
+*.keystore
+.vscode/
+Thumbs.db
+desktop.ini
+dist/
+out/
