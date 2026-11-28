@@ -17,7 +17,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "blbl.cat3399"
+        applicationId = "blbl.flagz"
         minSdk = 21
         targetSdk = 36
         versionCode = (project.findProperty("versionCode") as String?)?.toInt() ?: 1
@@ -74,10 +74,6 @@ android {
                 "META-INF/NOTICE*",
                 "META-INF/*.kotlin_module",
             )
-        }
-        jniLibs {
-            // IjkPlayer native libs are shipped as an on-demand plugin (downloaded when needed).
-            excludes += setOf("**/libijkplayer.so")
         }
     }
 }

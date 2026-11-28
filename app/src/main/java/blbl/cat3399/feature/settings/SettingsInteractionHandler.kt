@@ -26,7 +26,6 @@ import blbl.cat3399.core.io.DocumentExporter
 import blbl.cat3399.core.io.DocumentPickerContract
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.log.LogExporter
-import blbl.cat3399.core.log.LogUploadClient
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.AppConfigBackup
 import blbl.cat3399.core.prefs.AppPrefs
@@ -42,8 +41,6 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.popup.PopupAction
 import blbl.cat3399.core.ui.popup.PopupActionRole
-import blbl.cat3399.core.update.ApkUpdateFlow
-import blbl.cat3399.core.update.ApkUpdater
 import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
 import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.AudioBalanceLevel
@@ -93,10 +90,7 @@ class SettingsInteractionHandler(
         val onUriSelected: (Uri) -> Unit,
     )
 
-    private var testUpdateJob: Job? = null
-    private var testUpdateCheckJob: Job? = null
     private var exportLogsJob: Job? = null
-    private var uploadLogsJob: Job? = null
     private var clearCacheJob: Job? = null
     private var cacheSizeJob: Job? = null
     private var configTransferJob: Job? = null
@@ -105,7 +99,6 @@ class SettingsInteractionHandler(
     fun onSectionShown(sectionName: String) {
         when (sectionName) {
             "通用设置" -> updateCacheSize(force = false)
-            "关于应用" -> ensureTestUpdateChecked(force = false, refreshUi = false)
         }
     }
 
@@ -401,105 +394,6 @@ class SettingsInteractionHandler(
         }
     }
 
-    private fun showUploadLogsDialog() {
-        if (uploadLogsJob?.isActive == true) {
-            AppToast.show(activity, "正在上传…")
-            return
-        }
-
-        AppPopup.confirm(
-            context = activity,
-            title = "上传日志",
-            message =
-                "将日志上传给开发者便于排查问题。\n\n" +
-                    "会随日志附带设备、版本、屏幕和非登录配置元数据，不包含登录 Cookie。\n\n" +
-                    "反馈问题时请带上上传成功后显示的文件名。",
-            positiveText = "上传",
-            negativeText = "取消",
-            cancelable = true,
-            onPositive = { startUploadLogs() },
-        )
-    }
-
-    private fun startUploadLogs() {
-        uploadLogsJob?.cancel()
-        val popup =
-            AppPopup.progress(
-                context = activity,
-                title = "上传日志",
-                status = "准备中…",
-                negativeText = "取消",
-                cancelable = false,
-                onNegative = { uploadLogsJob?.cancel() },
-            )
-
-        uploadLogsJob =
-            activity.lifecycleScope.launch {
-                var exportedFile: File? = null
-                try {
-                    val nowMs = System.currentTimeMillis()
-                    val deviceUuid = BiliClient.prefs.deviceUuid
-                    val epochSeconds = (nowMs / 1000L).coerceAtLeast(0L)
-                    val deviceId8 = deviceUuid.replace("-", "").take(8).ifBlank { "unknown00" }
-                    val fileName = "${epochSeconds}-${deviceId8}.zip"
-
-                    popup?.updateProgress(null)
-                    popup?.updateStatus("打包中…")
-                    val export =
-                        withContext(Dispatchers.IO) {
-                            LogExporter.exportToLocalFile(
-                                context = activity,
-                                nowMs = nowMs,
-                                fileNameOverride = fileName,
-                                extras = ::buildLogExportExtras,
-                            ).also { exportedFile = it.file }
-                        }
-
-                    currentCoroutineContext().ensureActive()
-                    popup?.updateProgress(0)
-                    popup?.updateStatus("上传中… 0%")
-                    var lastPct = -1
-                    var lastUpdateAtMs = 0L
-                    val receipt = withContext(Dispatchers.IO) {
-                        LogUploadClient.uploadZip(
-                            file = export.file,
-                            fileName = export.fileName,
-                            onProgress = { sentBytes, totalBytes ->
-                                if (totalBytes <= 0L) return@uploadZip
-                                val pct = ((sentBytes.coerceAtLeast(0L) * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                val now = System.currentTimeMillis()
-                                if (pct == lastPct && now - lastUpdateAtMs < 80L) return@uploadZip
-                                lastPct = pct
-                                lastUpdateAtMs = now
-                                val hint = "${SettingsText.formatBytes(sentBytes)}/${SettingsText.formatBytes(totalBytes)}"
-                                popup?.updateProgress(pct)
-                                popup?.updateStatus("上传中… ${pct}% $hint")
-                            },
-                        )
-                    }
-
-                    AppLog.i("Settings", "upload logs success file=${export.fileName} key=${receipt.key} id=${receipt.id.orEmpty()} size=${receipt.sizeBytes}")
-
-                    popup?.dismiss()
-                    showFileResultPopup(
-                        title = "上传成功",
-                        fileName = export.fileName,
-                    )
-                } catch (_: CancellationException) {
-                    popup?.dismiss()
-                } catch (t: Throwable) {
-                    popup?.dismiss()
-                    AppLog.w("Settings", "upload logs failed", t)
-                    val msg = t.message?.takeIf { it.isNotBlank() } ?: "未知错误"
-                    AppToast.showLong(activity, "上传失败：$msg")
-                } finally {
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        exportedFile?.let { runCatching { it.delete() } }
-                    }
-                }
-            }
-    }
-
     private fun showFileResultPopup(
         title: String,
         fileName: String,
@@ -793,15 +687,6 @@ class SettingsInteractionHandler(
                 )
             }
 
-            SettingId.UploadLogs -> {
-                showUploadLogsDialog()
-            }
-
-            SettingId.AutoUpdateCheckEnabled -> {
-                prefs.autoUpdateCheckEnabled = !prefs.autoUpdateCheckEnabled
-                renderer.refreshSection(entry.id)
-            }
-
             SettingId.FullscreenEnabled -> {
                 prefs.fullscreenEnabled = !prefs.fullscreenEnabled
                 Immersive.apply(activity, prefs.fullscreenEnabled)
@@ -987,7 +872,7 @@ class SettingsInteractionHandler(
             }
 
             SettingId.PgcGridSpanCount -> {
-                val options = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9")
+                val options = listOf("1", "2", "3", "4", "5", "6")
                 showChoiceDialog(
                     title = "番剧/电视剧每行卡片数量",
                     items = options,
@@ -1604,22 +1489,6 @@ class SettingsInteractionHandler(
 
             SettingId.PlayerKernelCheck -> handlePlayerKernelCheck()
 
-            SettingId.CheckUpdate -> {
-                when (val checkState = state.testUpdateCheckState) {
-                    TestUpdateCheckState.Checking -> {
-                        AppToast.show(activity, "正在检查更新…")
-                    }
-
-                    is TestUpdateCheckState.UpdateAvailable -> {
-                        ApkUpdateFlow.showUpdatePrompt(activity, checkState.update) { selectedUpdate ->
-                            startTestUpdateDownload(selectedUpdate.versionName)
-                        }
-                    }
-
-                    else -> ensureTestUpdateChecked(force = true, refreshUi = true, promptIfUpdate = true)
-                }
-            }
-
             else -> AppLog.i("Settings", "click id=${entry.id.key} title=${entry.title}")
         }
     }
@@ -1631,15 +1500,7 @@ class SettingsInteractionHandler(
             }
 
             IjkPlayerPlugin.InstallStatus.Installed -> {
-                AppToast.show(activity, "播放器内核已是最新")
-            }
-
-            IjkPlayerPlugin.InstallStatus.NotInstalled,
-            IjkPlayerPlugin.InstallStatus.NeedsUpdate,
-            -> {
-                IjkPlayerPluginUi.ensureInstalled(activity) {
-                    renderer.refreshAboutSectionKeepPosition()
-                }
+                AppToast.show(activity, "IjkPlayer 内核已内置就绪")
             }
         }
     }
@@ -1655,7 +1516,6 @@ class SettingsInteractionHandler(
         runCatching { BiliClient.apiOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.cdnOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.appCdnOkHttp.connectionPool.evictAll() }
-        runCatching { ApkUpdater.evictConnections() }
     }
 
     private fun showChoiceDialog(title: String, items: List<String>, current: String, onPicked: (String) -> Unit) {
@@ -2695,10 +2555,6 @@ class SettingsInteractionHandler(
             AppToast.show(activity, "清理中…")
             return
         }
-        if (testUpdateJob?.isActive == true) {
-            AppToast.show(activity, "下载中，稍后再试")
-            return
-        }
 
         AppPopup.confirm(
             context = activity,
@@ -2737,22 +2593,28 @@ class SettingsInteractionHandler(
                     }
 
                     popup?.dismiss()
+                    if (activity.isFinishing || activity.isDestroyed) return@launch
                     AppToast.show(activity, "已清理缓存")
                     state.cacheSizeBytes = 0L
                     renderer.showSection(sectionIndex, focusId = focusId)
                     updateCacheSize(force = true)
                 } catch (_: CancellationException) {
                     popup?.dismiss()
-                    AppToast.show(activity, "已取消")
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        AppToast.show(activity, "已取消")
+                    }
                 } catch (t: Throwable) {
                     AppLog.w("Settings", "clear cache failed: ${t.message}", t)
                     popup?.dismiss()
-                    AppToast.showLong(activity, "清理失败")
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        AppToast.showLong(activity, "清理失败")
+                    }
                 }
             }
     }
 
     private fun updateCacheSize(force: Boolean) {
+        if (activity.isFinishing || activity.isDestroyed) return
         if (!force && state.cacheSizeBytes != null) return
         if (cacheSizeJob?.isActive == true) return
         cacheSizeJob =
@@ -2762,6 +2624,7 @@ class SettingsInteractionHandler(
                         val dirs = listOfNotNull(activity.cacheDir, activity.externalCacheDir)
                         dirs.sumOf { dirChildrenSizeBytes(it) }.coerceAtLeast(0L)
                     }
+                if (activity.isFinishing || activity.isDestroyed) return@launch
                 val old = state.cacheSizeBytes
                 state.cacheSizeBytes = size
                 if (old != size) {
@@ -2786,71 +2649,6 @@ class SettingsInteractionHandler(
             }
         }
         return total.coerceAtLeast(0L)
-    }
-
-    private fun ensureTestUpdateChecked(force: Boolean, refreshUi: Boolean = true, promptIfUpdate: Boolean = false) {
-        if (testUpdateJob?.isActive == true) return
-        if (testUpdateCheckJob?.isActive == true) return
-        if (state.testUpdateCheckState is TestUpdateCheckState.Checking) return
-
-        val now = System.currentTimeMillis()
-        val last = state.testUpdateCheckedAtMs
-        val hasFreshResult =
-            !force &&
-                last > 0 &&
-                now - last < SettingsConstants.UPDATE_CHECK_TTL_MS &&
-                state.testUpdateCheckState !is TestUpdateCheckState.Idle &&
-                state.testUpdateCheckState !is TestUpdateCheckState.Checking
-        if (hasFreshResult) return
-
-        state.testUpdateCheckState = TestUpdateCheckState.Checking
-        if (refreshUi) renderer.refreshAboutSectionKeepPosition()
-
-        testUpdateCheckJob =
-            activity.lifecycleScope.launch {
-                try {
-                    val update = ApkUpdater.fetchLatestUpdate()
-                    val latest = update.versionName
-                    val current = BuildConfig.VERSION_NAME
-                    state.testUpdateCheckState =
-                        if (ApkUpdater.isRemoteNewer(latest, current)) {
-                            TestUpdateCheckState.UpdateAvailable(update)
-                        } else {
-                            TestUpdateCheckState.Latest(latest)
-                        }
-                    state.testUpdateCheckedAtMs = System.currentTimeMillis()
-                    if (promptIfUpdate && state.testUpdateCheckState is TestUpdateCheckState.UpdateAvailable) {
-                        ApkUpdateFlow.showUpdatePrompt(activity, update) { selectedUpdate ->
-                            startTestUpdateDownload(selectedUpdate.versionName)
-                        }
-                    }
-                } catch (_: CancellationException) {
-                    return@launch
-                } catch (t: Throwable) {
-                    state.testUpdateCheckState = TestUpdateCheckState.Error(t.message ?: "检查失败")
-                    state.testUpdateCheckedAtMs = System.currentTimeMillis()
-                }
-                renderer.refreshAboutSectionKeepPosition()
-            }
-    }
-
-    private fun startTestUpdateDownload(latestVersionHint: String? = null) {
-        if (testUpdateJob?.isActive == true) {
-            AppToast.show(activity, "正在下载更新…")
-            return
-        }
-
-        testUpdateJob =
-            ApkUpdateFlow.startDownloadAndInstall(
-                activity = activity,
-                latestVersionHint = latestVersionHint,
-                apkUrl = latestVersionHint?.let(ApkUpdater::apkUrlFor),
-            ) { latestVersion, isNewer ->
-                if (!isNewer && latestVersionHint == null) state.testUpdateCheckState = TestUpdateCheckState.Latest(latestVersion)
-                state.testUpdateCheckedAtMs = System.currentTimeMillis()
-                renderer.refreshAboutSectionKeepPosition()
-            }
-                ?: return
     }
 
     private fun showProjectDialog() {
