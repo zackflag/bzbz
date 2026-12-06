@@ -72,7 +72,20 @@ internal class VideoCommentImageView
         fun isZoomed(): Boolean = zoomScale > MIN_SCALE + SCALE_EPSILON
 
         fun setSourceDimensions(width: Int?, height: Int?) {
-            updateLayoutDimensionRatio(imageDimensionRatio(width = width, height = height))
+            val safeW = width?.takeIf { it > 0 }
+            val safeH = height?.takeIf { it > 0 }
+            val clampedRatio =
+                if (safeW != null && safeH != null) {
+                    val aspect = safeW.toFloat() / safeH.toFloat()
+                    if (aspect in 0.25f..4.0f) {
+                        imageDimensionRatio(width = safeW, height = safeH)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            updateLayoutDimensionRatio(clampedRatio)
         }
 
         fun resetViewport() {

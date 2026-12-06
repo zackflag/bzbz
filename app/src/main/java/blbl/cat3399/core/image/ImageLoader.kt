@@ -2,7 +2,9 @@ package blbl.cat3399.core.image
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Looper
 import android.widget.ImageView
 import androidx.collection.LruCache
@@ -19,6 +21,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.WeakHashMap
 
 object ImageLoader {
@@ -36,9 +40,23 @@ object ImageLoader {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    fun loadInto(view: ImageView, url: String?) {
+    fun loadInto(
+        view: ImageView,
+        url: String?,
+        fallbackUrl: String? = null,
+        preferFullResolution: Boolean = false,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            scope.launch { loadInto(view, url) }
+            scope.launch {
+                loadInto(
+                    view = view,
+                    url = url,
+                    fallbackUrl = fallbackUrl,
+                    preferFullResolution = preferFullResolution,
+                    onResult = onResult,
+                )
+            }
             return
         }
         val normalized = normalizeImageUrl(url)
@@ -52,73 +70,121 @@ object ImageLoader {
             return
         }
 
-        val lastUrl = view.getTag(R.id.tag_image_loader_url) as? String
-        if (lastUrl == normalized) {
-            // If we already have a non-placeholder image for the same URL, keep it to prevent
+        val maxDimPx = if (preferFullResolution) MAX_BITMAP_DIMENSION_PX else resolveTargetMaxDimPx(view)
+        val cacheKey = cacheKeyFor(normalized, maxDimPx)
+        val normalizedFallback = normalizeImageUrl(fallbackUrl)?.takeIf { it != normalized }
+        val fallbackCacheKey = normalizedFallback?.let { cacheKeyFor(it, maxDimPx) }
+
+        val lastKey = view.getTag(R.id.tag_image_loader_url) as? String
+        if (lastKey == cacheKey) {
+            // If we already have a non-placeholder image for the same URL & size, keep it to prevent
             // flicker on rebind (e.g. switching tabs triggers notifyItemRangeChanged).
             val drawable = view.drawable
             if (drawable != null && drawable !is PlaceholderColorDrawable) {
                 inFlight.remove(view)?.cancel()
+                onResult?.invoke(true)
                 return
             }
             // If the same URL is already loading, keep the current placeholder.
             val inFlightJob = inFlight[view]
             if (inFlightJob != null && inFlightJob.isActive) return
         } else {
-            view.setTag(R.id.tag_image_loader_url, normalized)
+            view.setTag(R.id.tag_image_loader_url, cacheKey)
             inFlight.remove(view)?.cancel()
         }
 
-        val cached = cache.get(normalized)
+        val cached = cache.get(cacheKey) ?: fallbackCacheKey?.let { cache.get(it) }
         if (cached != null && !cached.isRecycled) {
             view.setImageBitmap(cached)
+            onResult?.invoke(true)
             return
         }
 
         if (view.drawable !is PlaceholderColorDrawable) {
             view.setImageDrawable(PlaceholderColorDrawable(PLACEHOLDER_COLOR))
         }
-        val maxDimPx = resolveTargetMaxDimPx(view)
         lateinit var job: Job
         job = scope.launch {
+            var loaded = false
+            var cancelled = false
             try {
-                val bmp = fetchOrJoinBitmap(normalized, maxDimPx)
+                val bmp =
+                    fetchOrJoinBitmap(
+                        primaryUrl = normalized,
+                        fallbackUrl = normalizedFallback,
+                        maxDimPx = maxDimPx,
+                        cacheKey = cacheKey,
+                    )
                 if (bmp != null && !bmp.isRecycled) {
-                    cache.put(normalized, bmp)
-                    if ((view.getTag(R.id.tag_image_loader_url) as? String) == normalized) {
+                    cache.put(cacheKey, bmp)
+                    if ((view.getTag(R.id.tag_image_loader_url) as? String) == cacheKey) {
                         view.setImageBitmap(bmp)
                     }
+                    loaded = true
                 }
             } catch (e: CancellationException) {
+                cancelled = true
                 throw e
             } catch (t: Throwable) {
-                AppLog.w(TAG, "load failed url=$normalized", t)
+                AppLog.w(TAG, "load failed url=$normalized fallback=$normalizedFallback", t)
             } finally {
+                val currentTagMatches = (view.getTag(R.id.tag_image_loader_url) as? String) == cacheKey
                 if (inFlight[view] === job) {
                     inFlight.remove(view)
+                }
+                if (currentTagMatches && !cancelled) {
+                    onResult?.invoke(loaded)
                 }
             }
         }
         inFlight[view] = job
     }
 
-    private suspend fun fetchOrJoinBitmap(url: String, maxDimPx: Int): Bitmap? {
-        val existing = inFlightByUrl[url]
+    private suspend fun fetchOrJoinBitmap(
+        primaryUrl: String,
+        fallbackUrl: String?,
+        maxDimPx: Int,
+        cacheKey: String,
+    ): Bitmap? {
+        val existing = inFlightByUrl[cacheKey]
         if (existing != null && existing.isActive) {
             return existing.await()
         }
         lateinit var deferred: Deferred<Bitmap?>
         deferred = scope.async {
             try {
-                val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(url) }
-                withContext(Dispatchers.Default) { decodeSampledBitmap(bytes, maxDimPx) }
+                val candidates = listOfNotNull(primaryUrl, fallbackUrl)
+                var lastError: Throwable? = null
+                for ((idx, candidateUrl) in candidates.withIndex()) {
+                    val maxAttempts = if (idx == 0 && fallbackUrl == null) 2 else 1
+                    for (attempt in 1..maxAttempts) {
+                        try {
+                            val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(candidateUrl, noCookies = true) }
+                            val bmp = withContext(Dispatchers.Default) { decodeSampledBitmap(bytes, maxDimPx) }
+                            if (bmp != null && !bmp.isRecycled) {
+                                return@async bmp
+                            }
+                            lastError = IOException("decode returned null url=$candidateUrl bytes=${bytes.size}")
+                            break
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            lastError = t
+                            if (attempt >= maxAttempts || t !is IOException) {
+                                break
+                            }
+                        }
+                    }
+                }
+                if (lastError != null) throw lastError
+                null
             } finally {
-                if (inFlightByUrl[url] === deferred) {
-                    inFlightByUrl.remove(url)
+                if (inFlightByUrl[cacheKey] === deferred) {
+                    inFlightByUrl.remove(cacheKey)
                 }
             }
         }
-        inFlightByUrl[url] = deferred
+        inFlightByUrl[cacheKey] = deferred
         return deferred.await()
     }
 
@@ -136,16 +202,40 @@ object ImageLoader {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
         val outW = boundsOpts.outWidth
         val outH = boundsOpts.outHeight
-        if (outW <= 0 || outH <= 0) return null
-        var sampleSize = 1
-        while ((outW / sampleSize) > safeMax || (outH / sampleSize) > safeMax) {
-            sampleSize *= 2
+        if (outW > 0 && outH > 0) {
+            var sampleSize = 1
+            while ((outW / sampleSize) > safeMax || (outH / sampleSize) > safeMax) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            if (decoded != null) return decoded
         }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return runCatching { decodeWithImageDecoder(bytes, safeMax) }.getOrNull()
+        }
+        return null
     }
 
-    private fun normalizeImageUrl(url: String?): String? {
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(bytes: ByteArray, maxDimPx: Int): Bitmap {
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val srcW = info.size.width
+            val srcH = info.size.height
+            if (srcW > 0 && srcH > 0 && (srcW > maxDimPx || srcH > maxDimPx)) {
+                val scale = minOf(maxDimPx.toFloat() / srcW.toFloat(), maxDimPx.toFloat() / srcH.toFloat())
+                val targetW = (srcW * scale).toInt().coerceAtLeast(1)
+                val targetH = (srcH * scale).toInt().coerceAtLeast(1)
+                decoder.setTargetSize(targetW, targetH)
+            }
+        }
+    }
+
+    internal fun cacheKeyFor(normalizedUrl: String, maxDimPx: Int): String = "$normalizedUrl#$maxDimPx"
+
+    internal fun normalizeImageUrl(url: String?): String? {
         val raw = url?.trim().takeIf { !it.isNullOrBlank() } ?: return null
         if (raw.startsWith("//")) return "https:$raw"
         if (!raw.startsWith("http://")) return raw
@@ -154,6 +244,8 @@ object ImageLoader {
         val isBiliCdn =
             host == "hdslb.com" ||
                 host.endsWith(".hdslb.com") ||
+                host == "biliimg.com" ||
+                host.endsWith(".biliimg.com") ||
                 host == "bilibili.com" ||
                 host.endsWith(".bilibili.com") ||
                 host == "bilivideo.com" ||

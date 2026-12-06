@@ -3,6 +3,8 @@ package blbl.cat3399.feature.video.comment
 import android.view.KeyEvent
 import android.view.View
 import blbl.cat3399.core.image.ImageLoader
+import blbl.cat3399.core.image.ImageUrl
+import blbl.cat3399.core.ui.AppToast
 import blbl.cat3399.core.ui.FocusReturn
 
 internal data class VideoCommentImageViewerViews(
@@ -197,7 +199,19 @@ internal class VideoCommentImageViewerController(
         val picture = currentPictures[idx]
         views.image.resetViewport()
         views.image.setSourceDimensions(width = picture.width, height = picture.height)
-        ImageLoader.loadInto(views.image, picture.url)
+        val preferredUrl = ImageUrl.commentLarge(picture.url) ?: picture.url
+        val fallbackUrl = picture.url.takeIf { it != preferredUrl }
+        ImageLoader.loadInto(
+            view = views.image,
+            url = preferredUrl,
+            fallbackUrl = fallbackUrl,
+            preferFullResolution = true,
+            onResult = { ok ->
+                if (!ok && isVisible() && index == idx && pictures.getOrNull(idx) == picture) {
+                    AppToast.show(views.container.context, "图片加载失败")
+                }
+            },
+        )
         updateNavigationUi()
     }
 

@@ -163,6 +163,8 @@ object BiliClient {
         val normalized = host.lowercase(java.util.Locale.US)
         return normalized == "hdslb.com" ||
             normalized.endsWith(".hdslb.com") ||
+            normalized == "biliimg.com" ||
+            normalized.endsWith(".biliimg.com") ||
             normalized == "bilivideo.com" ||
             normalized.endsWith(".bilivideo.com") ||
             normalized == "bilivideo.cn" ||

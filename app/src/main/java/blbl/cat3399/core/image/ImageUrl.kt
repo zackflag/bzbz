@@ -65,4 +65,6 @@ object ImageUrl {
         }
         return resized(url, suffix)
     }
+
+    fun commentLarge(url: String?): String? = resized(url, "@2048w.webp")
 }
