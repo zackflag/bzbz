@@ -1,3 +1,18 @@
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.BuiltArtifactsLoader
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -237,4 +252,63 @@ val checkThemeTokens =
 
 tasks.named("preBuild").configure {
     dependsOn(checkThemeTokens)
+}
+
+abstract class ExportApkToDistTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val apkFolder: DirectoryProperty
+
+    @get:Internal
+    abstract val builtArtifactsLoader: Property<BuiltArtifactsLoader>
+
+    @get:OutputFile
+    abstract val outputApkFile: RegularFileProperty
+
+    @TaskAction
+    fun export() {
+        val apkDir = apkFolder.get()
+        val builtArtifacts =
+            builtArtifactsLoader.get().load(apkDir)
+                ?: throw GradleException("No APK build metadata found in ${apkDir.asFile}")
+        val elements = builtArtifacts.elements
+        if (elements.size != 1) {
+            throw GradleException("Expected 1 APK output in ${apkDir.asFile}, found ${elements.size}")
+        }
+        val sourceApk = File(elements.single().outputFile)
+        val targetFile = outputApkFile.get().asFile
+        targetFile.parentFile?.mkdirs()
+        sourceApk.copyTo(targetFile, overwrite = true)
+        logger.lifecycle("Exported APK to ${targetFile.absolutePath}")
+    }
+}
+
+val distDir = layout.projectDirectory.dir("dist")
+
+androidComponents {
+    onVariants { variant ->
+        val variantName = variant.name
+        val capitalizedVariant = variantName.replaceFirstChar { it.uppercase() }
+        val versionProvider =
+            variant.outputs.firstOrNull()?.versionName
+                ?.map { raw -> (raw ?: "").trim().removePrefix("v").removePrefix("V").ifBlank { "1.0.0" } }
+                ?: provider { "1.0.0" }
+
+        val exportTask =
+            tasks.register<ExportApkToDistTask>("export${capitalizedVariant}ApkToDist") {
+                group = "distribution"
+                description = "Copies the built $variantName APK to app/dist with version in filename."
+                apkFolder.set(variant.artifacts.get(SingleArtifact.APK))
+                builtArtifactsLoader.set(variant.artifacts.getBuiltArtifactsLoader())
+                outputApkFile.set(
+                    versionProvider.map { version ->
+                        distDir.file("bzbz-$version-$variantName.apk")
+                    },
+                )
+            }
+
+        tasks.matching { it.name == "assemble$capitalizedVariant" }.configureEach {
+            finalizedBy(exportTask)
+        }
+    }
 }
