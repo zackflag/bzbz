@@ -300,8 +300,15 @@ internal fun PlayerActivity.maybeTickAutoSkipSegments(posMs: Long) {
     if (autoSkipSegments.isEmpty()) return
     val windowEndMs = posMs + PlayerActivity.AUTO_SKIP_START_WINDOW_MS
     val candidate = findAutoSkipCandidate(autoSkipSegments, autoSkipHandledSegmentIds, posMs, windowEndMs) ?: return
+    val remainingMs = (candidate.endMs - maxOf(posMs, candidate.startMs)).coerceAtLeast(0L)
+    val delayMs =
+        if (remainingMs in 1L..PlayerActivity.AUTO_SKIP_DELAY_MS) {
+            minOf(PlayerActivity.AUTO_SKIP_DELAY_MS, (remainingMs - 350L).coerceAtLeast(250L))
+        } else {
+            PlayerActivity.AUTO_SKIP_DELAY_MS
+        }
 
-    autoSkipPending = PendingAutoSkip(token = autoSkipToken, segment = candidate, dueAtElapsedMs = now + PlayerActivity.AUTO_SKIP_DELAY_MS)
+    autoSkipPending = PendingAutoSkip(token = autoSkipToken, segment = candidate, dueAtElapsedMs = now + delayMs)
     trace?.log("skipseg:pending", "id=${candidate.id} cat=${candidate.category ?: ""} src=${candidate.source}")
     showAutoSkipHint(candidate)
 }

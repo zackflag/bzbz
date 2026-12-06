@@ -356,6 +356,7 @@ internal fun PlayerActivity.startPlayback(
     autoSkipPending = null
     binding.seekProgress.clearSegments()
     binding.progressPersistentBottom.clearSegments()
+    binding.progressSeekOsd.clearSegments()
     autoSkipMarkersDirty = true
     autoSkipMarkersDurationMs = -1L
     autoSkipMarkersShown = false

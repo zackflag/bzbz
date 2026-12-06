@@ -74,7 +74,7 @@ object SponsorBlockApi {
 
     private data class RequestAttempt(
         val result: FetchResult,
-        val isNetworkFailure: Boolean,
+        val isRetryableFailure: Boolean,
     )
 
     suspend fun skipSegments(bvid: String, cid: Long, forceRefresh: Boolean = false): FetchResult {
@@ -202,20 +202,81 @@ object SponsorBlockApi {
 
     private suspend fun querySkipSegments(bvid: String, cid: Long?, forceRefresh: Boolean): FetchResult {
         val primaryBaseUrl = BiliClient.prefs.playerAutoSkipServerBaseUrl
-        return querySkipSegmentsOnce(baseUrl = primaryBaseUrl, bvid = bvid, cid = cid, forceRefresh = forceRefresh).result
-    }
-
-    private suspend fun querySkipSegmentsOnce(baseUrl: String, bvid: String, cid: Long?, forceRefresh: Boolean): RequestAttempt {
-        val url = buildSkipSegmentsUrl(baseUrl = baseUrl, bvid = bvid, cid = cid)
-        return runCatching {
+        return querySkipSegmentsWithFallback(
+            primaryBaseUrl = primaryBaseUrl,
+            fallbackBaseUrl = AppPrefs.FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL,
+            bvid = bvid,
+            cid = cid,
+            forceRefresh = forceRefresh,
+        ) { url, headers ->
             BiliClient.requestStringResponse(
                 url = url,
                 method = "GET",
-                headers = sponsorBlockRequestHeaders(forceRefresh = forceRefresh),
+                headers = headers,
                 noCookies = true,
             )
+        }
+    }
+
+    internal suspend fun querySkipSegmentsWithFallback(
+        primaryBaseUrl: String,
+        fallbackBaseUrl: String,
+        bvid: String,
+        cid: Long?,
+        forceRefresh: Boolean,
+        parseSegments: (String) -> List<Segment> = ::parseSkipSegments,
+        request: suspend (url: String, headers: Map<String, String>) -> BiliClient.StringResponse,
+    ): FetchResult {
+        val primary =
+            querySkipSegmentsOnce(
+                baseUrl = primaryBaseUrl,
+                bvid = bvid,
+                cid = cid,
+                forceRefresh = forceRefresh,
+                parseSegments = parseSegments,
+                request = request,
+            )
+        if (!primary.isRetryableFailure || primaryBaseUrl == fallbackBaseUrl) {
+            return primary.result
+        }
+
+        AppLog.w(
+            TAG,
+            "skipSegments primary failure, retry fallback base=$fallbackBaseUrl " +
+                "bvid=$bvid ${requestScopeLabel(cid)} detail=${primary.result.detail.orEmpty()}",
+        )
+        val fallback =
+            querySkipSegmentsOnce(
+                baseUrl = fallbackBaseUrl,
+                bvid = bvid,
+                cid = cid,
+                forceRefresh = forceRefresh,
+                parseSegments = parseSegments,
+                request = request,
+            )
+        if (fallback.isRetryableFailure) {
+            val primaryDetail = primary.result.detail ?: "primary_error"
+            val fallbackDetail = fallback.result.detail ?: "fallback_error"
+            return FetchResult(state = FetchState.ERROR, detail = "primary=$primaryDetail; retry=$fallbackDetail")
+        }
+        return fallback.result.annotate("retry_fallback")
+    }
+
+    private suspend fun querySkipSegmentsOnce(
+        baseUrl: String,
+        bvid: String,
+        cid: Long?,
+        forceRefresh: Boolean,
+        parseSegments: (String) -> List<Segment> = ::parseSkipSegments,
+        request: suspend (url: String, headers: Map<String, String>) -> BiliClient.StringResponse,
+    ): RequestAttempt {
+        val url = buildSkipSegmentsUrl(baseUrl = baseUrl, bvid = bvid, cid = cid)
+        val headers = sponsorBlockRequestHeaders(forceRefresh = forceRefresh)
+        return runCatching {
+            request(url, headers)
         }.fold(
             onSuccess = { response ->
+                val retryableHttp = !response.isSuccessful && response.code != 404 && (response.code >= 500 || response.code == 403 || response.code == 429)
                 RequestAttempt(
                     result =
                         when {
@@ -232,7 +293,7 @@ object SponsorBlockApi {
                                 )
 
                             else -> {
-                                runCatching { parseSkipSegments(response.body) }
+                                runCatching { parseSegments(response.body) }
                                     .fold(
                                         onSuccess = { parsed ->
                                             FetchResult(
@@ -250,7 +311,7 @@ object SponsorBlockApi {
                                     )
                             }
                         },
-                    isNetworkFailure = false,
+                    isRetryableFailure = retryableHttp,
                 )
             },
             onFailure = { t ->
@@ -261,7 +322,7 @@ object SponsorBlockApi {
                             state = FetchState.ERROR,
                             detail = "${requestDetail(cid = cid, baseUrl = baseUrl)} ${t.javaClass.simpleName}:${t.message.orEmpty()}",
                         ),
-                    isNetworkFailure = isRetryableNetworkFailure(t),
+                    isRetryableFailure = isRetryableNetworkFailure(t),
                 )
             },
         )
