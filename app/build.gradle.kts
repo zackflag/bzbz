@@ -16,12 +16,34 @@ android {
         return null
     }
 
+    fun deriveSemanticVersionCode(versionName: String): Int? {
+        val cleaned = versionName.trim().removePrefix("v").removePrefix("V")
+        val digits = cleaned.takeWhile { it.isDigit() || it == '.' }
+        val parts = digits.split('.').filter { it.isNotBlank() }.map { it.toIntOrNull() ?: return null }
+        if (parts.isEmpty()) return null
+        val major = parts.getOrElse(0) { 0 }
+        val minor = parts.getOrElse(1) { 0 }.coerceIn(0, 99)
+        val patch = parts.getOrElse(2) { 0 }.coerceIn(0, 99)
+        return (major * 10000 + minor * 100 + patch).takeIf { it > 0 }
+    }
+
     defaultConfig {
         applicationId = "blbl.flagz"
         minSdk = 21
         targetSdk = 36
-        versionCode = (project.findProperty("versionCode") as String?)?.toInt() ?: 1
-        versionName = project.findProperty("versionName") as String? ?: "0.1.0"
+        val cliProps = gradle.startParameter.projectProperties
+        val resolvedVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        val explicitCliCode = cliProps["versionCode"]?.trim()?.toIntOrNull()
+        val propCode = (project.findProperty("versionCode") as String?)?.trim()?.toIntOrNull()
+        val resolvedVersionCode =
+            explicitCliCode
+                ?: if (cliProps.containsKey("versionName")) {
+                    deriveSemanticVersionCode(resolvedVersionName) ?: propCode ?: 10000
+                } else {
+                    propCode ?: deriveSemanticVersionCode(resolvedVersionName) ?: 10000
+                }
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         vectorDrawables {
             useSupportLibrary = true

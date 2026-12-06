@@ -1,14 +1,15 @@
 # CHANGELOG
 
-## 0.1.30-bzbz.1
+## 1.0.0
 
-基于上游 `cat3399/blbl` (`8aac673`) 二次开发：
+基于上游 `cat3399/blbl` (`8aac673`) 二次开发的 `bzbz`（`blbl.flagz`）首个正式版：
 
-1. 应用更名为 `bzbz`，包名更改为 `blbl.flagz`；移除自动更新与日志上传功能（保留本地日志/配置导出）；内置 `ijkplayer-cmake-release.aar`（`k0.8.9-beta-260905234237`），不再远程下载 `.so`
-2. 修复 ExoPlayer 偶发播放卡顿、无缝切流轨道匹配、CDN 容灾切线及音量均衡器状态问题；优化 IjkPlayer 点播/直播 FFmpeg 缓冲参数、请求头与 Surface 处理
-3. 修复 ImageLoader 内存/降采样 OOM 与并发去重，修正弹幕计时器/线程生命周期与缓存回收，修复评论列表并发刷新及稳定 ID 问题
-4. 修复网络与 Cookie 并发/过期清理、多账号切换缓存、gRPC ProGuard 保留规则、`avToBv` 算法、`android:allowBackup="false"` 与配置导入导出安全性
-5. 修复直播消息客户端重连/鉴权刷新、焦点与弹窗泄漏、分页请求竞态及搜索/动态/详情页生命周期绑定问题
+1. 应用更名为 `bzbz`，包名更改为 `blbl.flagz`，版本号从 `1.0.0`（`versionCode = 10000`）起统一管理；移除日志上传并内置 `ijkplayer-cmake-release.aar`（`k0.8.9-beta-260905234237`）
+2. 恢复在线检测更新功能，默认接入自建更新服务器 `http://47.100.78.241:8181`（配套提供 `server/update-server` Linux 服务端与 Web 上传后台）
+3. 修复广告自动跳过回退镜像失效与短片段跳过边界问题
+4. 修复评论区大图加载失败问题（补充 `biliimg.com` 域名处理、`@2048w.webp` 大图转换与原图兜底、API 28+ `ImageDecoder` 兜底解码与失败提示）
+5. 修复 ExoPlayer 偶发播放卡顿、无缝切流轨道匹配、CDN 容灾切线、IjkPlayer 缓冲/请求头、ImageLoader 降采样、弹幕计时器/线程生命周期与评论列表刷新问题
+6. 修复网络与 Cookie 并发/过期清理、gRPC ProGuard 保留规则、`avToBv` 算法、`android:allowBackup="false"`、直播客户端、焦点/弹窗泄漏与详情页生命周期问题
 
 ## 0.1.29
 

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Version name (e.g. 0.1.1)"
+        description: "Version name (e.g. 1.0.0)"
         required: true
       changelog:
         description: "Release notes/changelog (optional; supports multiline)"
@@ -27,7 +27,7 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
       - name: Build debug APK
-        run: ./gradlew assembleDebug -PversionName=${{ inputs.version_name }} -PversionCode=${{ github.run_number }}
+        run: ./gradlew assembleDebug -PversionName=${{ inputs.version_name }}
       - name: Upload debug APK to R2 (optional)
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

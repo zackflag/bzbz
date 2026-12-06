@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Version name (e.g. 0.1.1)"
+        description: "Version name (e.g. 1.0.0)"
         required: true
       changelog:
         description: "Release notes/changelog (optional; supports multiline)"
@@ -35,7 +35,7 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease -PversionName=${{ inputs.version_name }} -PversionCode=${{ github.run_number }}
+        run: ./gradlew assembleRelease -PversionName=${{ inputs.version_name }}
       - name: Archive release mapping
         env:
           VERSION_NAME: ${{ inputs.version_name }}
