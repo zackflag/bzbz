@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bzbz 应用更新管理后台</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f131a;
+      --card: #171d27;
+      --card-2: #1e2633;
+      --border: #2a3446;
+      --text: #eef2f8;
+      --muted: #9aa7bd;
+      --accent: #fb7299;
+      --accent-hover: #ff86a8;
+      --ok: #3ad29f;
+      --danger: #f56c6c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 28px 18px 48px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(251, 114, 153, 0.16);
+      color: var(--accent);
+      border: 1px solid rgba(251, 114, 153, 0.35);
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 17px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 24px 16px;
+      text-align: center;
+      background: rgba(30, 38, 51, 0.45);
+      cursor: pointer;
+      margin-bottom: 14px;
+      transition: border-color 0.2s, background 0.2s;
+    }
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(251, 114, 153, 0.08);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 16px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+      text-decoration: none;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-ghost {
+      background: var(--card-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-ghost:hover { border-color: var(--muted); background: #263041; }
+    .btn-danger {
+      background: rgba(245, 108, 108, 0.16);
+      color: #ff9c9c;
+      border-color: rgba(245, 108, 108, 0.35);
+    }
+    .btn-danger:hover { background: rgba(245, 108, 108, 0.28); }
+    .progress-wrap {
+      display: none;
+      margin-top: 12px;
+    }
+    .progress-bar {
+      height: 8px;
+      background: var(--card-2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+    .progress-bar > div {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), #ff9eb8);
+      transition: width 0.15s;
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+    .msg {
+      margin-top: 10px;
+      font-size: 13px;
+      min-height: 20px;
+    }
+    .msg.ok { color: var(--ok); }
+    .msg.err { color: var(--danger); }
+    .version-item {
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
+    }
+    .version-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .version-title {
+      font-size: 16px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .tag {
+      font-size: 12px;
+      padding: 1px 7px;
+      border-radius: 6px;
+      background: #283346;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .tag.latest {
+      background: rgba(58, 210, 159, 0.15);
+      color: var(--ok);
+      border: 1px solid rgba(58, 210, 159, 0.35);
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    pre.changelog {
+      margin: 10px 0 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #121720;
+      border: 1px solid #242e3f;
+      white-space: pre-wrap;
+      font-family: inherit;
+      font-size: 13px;
+      color: #d6deeb;
+    }
+    .meta-line {
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>bzbz APK 更新发布台 <span class="badge">blbl.flagz</span></h1>
+      <div class="actions">
+        <a class="btn btn-ghost" href="/api/update/latest" target="_blank">查看更新 JSON</a>
+        <button id="btn-logout" class="btn btn-ghost hidden" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <section id="login-card" class="card hidden">
+      <h2>管理员登录</h2>
+      <p class="muted">请输入管理员密码后上传或管理 APK 版本。</p>
+      <div class="row">
+        <div>
+          <label for="login-password">管理员密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="输入密码" />
+        </div>
+      </div>
+      <button id="btn-login" class="btn" type="button">登录</button>
+      <div id="login-msg" class="msg"></div>
+    </section>
+
+    <main id="admin-main" class="hidden">
+      <section class="card">
+        <h2>上传新版本 APK</h2>
+        <div id="dropzone" class="dropzone">
+          <input id="apk-file" type="file" accept=".apk" class="hidden" />
+          <div id="dropzone-text">点击或拖拽 <strong>.apk</strong> 文件到此处</div>
+          <div id="file-info" class="muted" style="margin-top:6px;">上传后服务端将自动解析包名与版本信息</div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="version-name">版本号 (versionName，留空则从 APK 自动解析)</label>
+            <input id="version-name" type="text" placeholder="例如 1.0.1" />
+          </div>
+          <div>
+            <label for="version-code">版本数字 (versionCode，留空则自动解析)</label>
+            <input id="version-code" type="number" min="1" placeholder="例如 10001" />
+          </div>
+          <div>
+            <label for="channel">分发通道</label>
+            <select id="channel">
+              <option value="all">all（Debug/Release 通用）</option>
+              <option value="release">release（正式版）</option>
+              <option value="debug">debug（调试版）</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-bottom:14px;">
+          <label for="changelog">更新日志</label>
+          <textarea id="changelog" placeholder="输入本次更新说明，将展示在 App 更新弹窗中…"></textarea>
+        </div>
+        <button id="btn-upload" class="btn" type="button">上传并发布</button>
+        <div id="progress-wrap" class="progress-wrap">
+          <div class="progress-bar"><div id="progress-fill"></div></div>
+          <div id="progress-text" class="muted">准备上传…</div>
+        </div>
+        <div id="upload-msg" class="msg"></div>
+      </section>
+
+      <section class="card">
+        <div class="version-head" style="margin-bottom:12px;">
+          <h2 style="margin:0;">已发布版本</h2>
+          <button id="btn-refresh" class="btn btn-ghost" type="button">刷新列表</button>
+        </div>
+        <div id="versions-list"><div class="muted">加载中…</div></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    let selectedFile = null;
+
+    function fmtBytes(n) {
+      if (!n || n <= 0) return "0 B";
+      const units = ["B", "KB", "MB", "GB"];
+      let idx = 0;
+      let val = n;
+      while (val >= 1024 && idx < units.length - 1) {
+        val /= 1024;
+        idx++;
+      }
+      return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+    }
+
+    function escapeHtml(s) {
+      return String(s || "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    async function checkSession() {
+      const res = await fetch("/api/admin/session", { credentials: "same-origin" });
+      const data = await res.json();
+      if (data.authenticated) {
+        el("login-card").classList.add("hidden");
+        el("admin-main").classList.remove("hidden");
+        el("btn-logout").classList.remove("hidden");
+        await loadVersions();
+      } else {
+        el("login-card").classList.remove("hidden");
+        el("admin-main").classList.add("hidden");
+        el("btn-logout").classList.add("hidden");
+      }
+    }
+
+    el("btn-login").addEventListener("click", async () => {
+      const pwd = el("login-password").value;
+      el("login-msg").textContent = "";
+      el("login-msg").className = "msg";
+      const res = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ password: pwd }),
+      });
+      if (res.ok) {
+        el("login-password").value = "";
+        await checkSession();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        el("login-msg").textContent = err.error || "密码错误";
+        el("login-msg").className = "msg err";
+      }
+    });
+
+    el("login-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") el("btn-login").click();
+    });
+
+    el("btn-logout").addEventListener("click", async () => {
+      await fetch("/api/admin/logout", { method: "POST", credentials: "same-origin" });
+      await checkSession();
+    });
+
+    const dz = el("dropzone");
+    const fileInput = el("apk-file");
+    dz.addEventListener("click", () => fileInput.click());
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      const f = e.dataTransfer?.files?.[0];
+      if (f) pickFile(f);
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files?.[0]) pickFile(fileInput.files[0]);
+    });
+
+    function pickFile(file) {
+      selectedFile = file;
+      el("dropzone-text").innerHTML = `已选择: <strong>${escapeHtml(file.name)}</strong>`;
+      el("file-info").textContent = `大小: ${fmtBytes(file.size)}`;
+    }
+
+    el("btn-upload").addEventListener("click", () => {
+      if (!selectedFile) {
+        el("upload-msg").textContent = "请先选择 .apk 文件";
+        el("upload-msg").className = "msg err";
+        return;
+      }
+      const btn = el("btn-upload");
+      btn.disabled = true;
+      el("upload-msg").textContent = "";
+      el("upload-msg").className = "msg";
+      el("progress-wrap").style.display = "block";
+      el("progress-fill").style.width = "0%";
+      el("progress-text").textContent = "正在上传…";
+
+      const params = new URLSearchParams();
+      params.set("filename", selectedFile.name);
+      params.set("channel", el("channel").value);
+      const vn = el("version-name").value.trim();
+      const vc = el("version-code").value.trim();
+      const cl = el("changelog").value;
+      if (vn) params.set("versionName", vn);
+      if (vc) params.set("versionCode", vc);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/admin/upload?${params.toString()}`, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("Content-Type", "application/vnd.android.package-archive");
+      xhr.setRequestHeader("X-Changelog-B64", btoa(unescape(encodeURIComponent(cl))));
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.round((ev.loaded / ev.total) * 100);
+          el("progress-fill").style.width = `${pct}%`;
+          el("progress-text").textContent = `上传进度：${pct}%（${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}）`;
+        }
+      };
+
+      xhr.onload = async () => {
+        btn.disabled = false;
+        const body = (() => { try { return JSON.parse(xhr.responseText); } catch { return {}; } })();
+        if (xhr.status >= 200 && xhr.status < 300) {
+          el("progress-fill").style.width = "100%";
+          el("progress-text").textContent = "上传并解析完成";
+          el("upload-msg").textContent = `发布成功：${body.version?.versionName || ""} (code=${body.version?.versionCode || ""})`;
+          el("upload-msg").className = "msg ok";
+          selectedFile = null;
+          fileInput.value = "";
+          el("dropzone-text").innerHTML = '点击或拖拽 <strong>.apk</strong> 文件到此处';
+          el("file-info").textContent = "上传后服务端将自动解析包名与版本信息";
+          el("version-name").value = "";
+          el("version-code").value = "";
+          el("changelog").value = "";
+          await loadVersions();
+        } else {
+          el("upload-msg").textContent = `发布失败：${body.error || xhr.statusText || xhr.status}`;
+          el("upload-msg").className = "msg err";
+          if (xhr.status === 401) await checkSession();
+        }
+      };
+
+      xhr.onerror = () => {
+        btn.disabled = false;
+        el("upload-msg").textContent = "网络错误，上传中断";
+        el("upload-msg").className = "msg err";
+      };
+
+      xhr.send(selectedFile);
+    });
+
+    async function loadVersions() {
+      const box = el("versions-list");
+      const res = await fetch("/api/admin/versions", { credentials: "same-origin" });
+      if (res.status === 401) {
+        await checkSession();
+        return;
+      }
+      const data = await res.json();
+      const list = data.versions || [];
+      if (!list.length) {
+        box.innerHTML = '<div class="muted">暂无已发布版本，请先在上方上传 APK。</div>';
+        return;
+      }
+      box.innerHTML = list.map((v, idx) => `
+        <div class="version-item">
+          <div class="version-head">
+            <div>
+              <div class="version-title">
+                <span>v${escapeHtml(v.versionName)}</span>
+                <span class="tag">code: ${escapeHtml(v.versionCode)}</span>
+                <span class="tag">${escapeHtml(v.channel)}</span>
+                ${idx === 0 ? '<span class="tag latest">最新</span>' : ''}
+              </div>
+              <div class="meta-line">
+                包名: ${escapeHtml(v.packageName || '-')} · 大小: ${fmtBytes(v.fileSize)} · 下载次数: ${v.downloadCount || 0} · 发布时间: ${escapeHtml(v.uploadedAt)}
+              </div>
+              <div class="meta-line">SHA-256: ${escapeHtml(v.sha256)}</div>
+            </div>
+            <div class="actions">
+              <a class="btn btn-ghost" href="${escapeHtml(v.apkPath)}" download>下载 APK</a>
+              <button class="btn btn-ghost" type="button" onclick="editChangelog('${escapeHtml(v.id)}')">编辑日志</button>
+              <button class="btn btn-danger" type="button" onclick="deleteVersion('${escapeHtml(v.id)}', '${escapeHtml(v.versionName)}')">删除</button>
+            </div>
+          </div>
+          <pre class="changelog" id="cl-${escapeHtml(v.id)}">${escapeHtml(v.changelog || "暂无更新日志")}</pre>
+        </div>
+      `).join("");
+    }
+
+    window.editChangelog = async (id) => {
+      const current = el(`cl-${id}`)?.textContent || "";
+      const next = prompt("请输入新的更新日志：", current === "暂无更新日志" ? "" : current);
+      if (next === null) return;
+      const res = await fetch(`/api/admin/versions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ changelog: next }),
+      });
+      if (res.ok) await loadVersions();
+      else alert("保存失败");
+    };
+
+    window.deleteVersion = async (id, versionName) => {
+      if (!confirm(`确定删除版本 ${versionName} 吗？对应 APK 文件也将被移除。`)) return;
+      const res = await fetch(`/api/admin/versions/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (res.ok) await loadVersions();
+      else alert("删除失败");
+    };
+
+    el("btn-refresh").addEventListener("click", loadVersions);
+    checkSession();
+  </script>
+</body>
+</html>

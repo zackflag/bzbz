@@ -41,6 +41,8 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.popup.PopupAction
 import blbl.cat3399.core.ui.popup.PopupActionRole
+import blbl.cat3399.core.update.ApkUpdateFlow
+import blbl.cat3399.core.update.ApkUpdater
 import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
 import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.AudioBalanceLevel
@@ -90,6 +92,8 @@ class SettingsInteractionHandler(
         val onUriSelected: (Uri) -> Unit,
     )
 
+    private var updateDownloadJob: Job? = null
+    private var updateCheckJob: Job? = null
     private var exportLogsJob: Job? = null
     private var clearCacheJob: Job? = null
     private var cacheSizeJob: Job? = null
@@ -99,6 +103,7 @@ class SettingsInteractionHandler(
     fun onSectionShown(sectionName: String) {
         when (sectionName) {
             "通用设置" -> updateCacheSize(force = false)
+            "关于应用" -> ensureUpdateChecked(force = false, refreshUi = false)
         }
     }
 
@@ -1489,6 +1494,29 @@ class SettingsInteractionHandler(
 
             SettingId.PlayerKernelCheck -> handlePlayerKernelCheck()
 
+            SettingId.AutoUpdateCheckEnabled -> {
+                prefs.autoUpdateCheckEnabled = !prefs.autoUpdateCheckEnabled
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.CheckUpdate -> {
+                when (val checkState = state.updateCheckState) {
+                    UpdateCheckState.Checking -> {
+                        AppToast.show(activity, "正在检查更新…")
+                    }
+
+                    is UpdateCheckState.UpdateAvailable -> {
+                        ApkUpdateFlow.showUpdatePrompt(activity, checkState.update) { selectedUpdate ->
+                            startUpdateDownload(selectedUpdate)
+                        }
+                    }
+
+                    else -> ensureUpdateChecked(force = true, refreshUi = true, promptIfUpdate = true)
+                }
+            }
+
+            SettingId.UpdateServerBaseUrl -> showUpdateServerBaseUrlDialog(state.currentSectionIndex, entry.id)
+
             else -> AppLog.i("Settings", "click id=${entry.id.key} title=${entry.title}")
         }
     }
@@ -1516,6 +1544,7 @@ class SettingsInteractionHandler(
         runCatching { BiliClient.apiOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.cdnOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.appCdnOkHttp.connectionPool.evictAll() }
+        runCatching { ApkUpdater.evictConnections() }
     }
 
     private fun showChoiceDialog(title: String, items: List<String>, current: String, onPicked: (String) -> Unit) {
@@ -2555,6 +2584,10 @@ class SettingsInteractionHandler(
             AppToast.show(activity, "清理中…")
             return
         }
+        if (updateDownloadJob?.isActive == true) {
+            AppToast.show(activity, "更新下载中，稍后再试")
+            return
+        }
 
         AppPopup.confirm(
             context = activity,
@@ -2649,6 +2682,118 @@ class SettingsInteractionHandler(
             }
         }
         return total.coerceAtLeast(0L)
+    }
+
+    private fun showUpdateServerBaseUrlDialog(sectionIndex: Int, focusId: SettingId) {
+        val prefs = BiliClient.prefs
+        AppPopup.input(
+            context = activity,
+            title = "更新服务器地址",
+            initial = prefs.updateServerBaseUrl,
+            hint = "例如 ${AppPrefs.DEFAULT_UPDATE_SERVER_BASE_URL}",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            minLines = 1,
+            positiveText = "保存",
+            negativeText = "取消",
+            neutralText = "恢复默认",
+            validate = { text ->
+                val normalized = AppPrefs.normalizeUpdateServerBaseUrl(text)
+                if (normalized == null) {
+                    AppToast.show(activity, "请输入完整地址（如 ${AppPrefs.DEFAULT_UPDATE_SERVER_BASE_URL}）")
+                    false
+                } else {
+                    true
+                }
+            },
+            onPositive = { text ->
+                val url = AppPrefs.normalizeUpdateServerBaseUrl(text) ?: return@input
+                prefs.updateServerBaseUrl = url
+                state.updateCheckState = UpdateCheckState.Idle
+                state.updateCheckedAtMs = -1L
+                evictNetworkConnections()
+                AppToast.show(activity, "已更新服务器地址")
+                renderer.showSection(sectionIndex, focusId = focusId)
+            },
+            onNeutral = {
+                prefs.updateServerBaseUrl = AppPrefs.DEFAULT_UPDATE_SERVER_BASE_URL
+                state.updateCheckState = UpdateCheckState.Idle
+                state.updateCheckedAtMs = -1L
+                evictNetworkConnections()
+                AppToast.show(activity, "更新服务器地址已恢复默认")
+                renderer.showSection(sectionIndex, focusId = focusId)
+            },
+        )
+    }
+
+    private fun ensureUpdateChecked(force: Boolean, refreshUi: Boolean = true, promptIfUpdate: Boolean = false) {
+        if (updateDownloadJob?.isActive == true) return
+        if (updateCheckJob?.isActive == true) return
+        if (state.updateCheckState is UpdateCheckState.Checking) return
+
+        val now = System.currentTimeMillis()
+        val last = state.updateCheckedAtMs
+        val hasFreshResult =
+            !force &&
+                last > 0 &&
+                now - last < SettingsConstants.UPDATE_CHECK_TTL_MS &&
+                state.updateCheckState !is UpdateCheckState.Idle &&
+                state.updateCheckState !is UpdateCheckState.Checking
+        if (hasFreshResult) return
+
+        state.updateCheckState = UpdateCheckState.Checking
+        if (refreshUi) renderer.refreshAboutSectionKeepPosition()
+
+        updateCheckJob =
+            activity.lifecycleScope.launch {
+                try {
+                    val update = ApkUpdater.fetchLatestUpdate()
+                    if (activity.isFinishing || activity.isDestroyed) return@launch
+                    val latest = update.versionName
+                    state.updateCheckState =
+                        if (ApkUpdater.isRemoteNewer(update)) {
+                            UpdateCheckState.UpdateAvailable(update)
+                        } else {
+                            UpdateCheckState.Latest(latest)
+                        }
+                    state.updateCheckedAtMs = System.currentTimeMillis()
+                    if (promptIfUpdate && state.updateCheckState is UpdateCheckState.UpdateAvailable) {
+                        ApkUpdateFlow.showUpdatePrompt(activity, update) { selectedUpdate ->
+                            startUpdateDownload(selectedUpdate)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (activity.isFinishing || activity.isDestroyed) return@launch
+                    state.updateCheckState = UpdateCheckState.Error(t.message ?: "检查失败")
+                    state.updateCheckedAtMs = System.currentTimeMillis()
+                }
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    renderer.refreshAboutSectionKeepPosition()
+                }
+            }
+    }
+
+    private fun startUpdateDownload(selectedUpdate: ApkUpdater.RemoteUpdate? = null) {
+        if (updateDownloadJob?.isActive == true) {
+            AppToast.show(activity, "正在下载更新…")
+            return
+        }
+
+        updateDownloadJob =
+            ApkUpdateFlow.startDownloadAndInstall(
+                activity = activity,
+                selectedUpdate = selectedUpdate,
+            ) { latest, isNewer ->
+                if (!isNewer && selectedUpdate == null) {
+                    state.updateCheckState = UpdateCheckState.Latest(latest.versionName)
+                }
+                state.updateCheckedAtMs = System.currentTimeMillis()
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    renderer.refreshAboutSectionKeepPosition()
+                }
+            }
+                ?: return
     }
 
     private fun showProjectDialog() {

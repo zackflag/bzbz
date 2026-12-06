@@ -109,6 +109,9 @@ enum class SettingId(
     QqGroup("qq_group"),
     LogTag("log_tag"),
     ExportLogs("export_logs"),
+    AutoUpdateCheckEnabled("auto_update_check_enabled"),
+    CheckUpdate("check_update"),
+    UpdateServerBaseUrl("update_server_base_url"),
 
     // 设备信息
     DeviceCpu("device_cpu"),

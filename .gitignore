@@ -26,3 +26,6 @@ Thumbs.db
 desktop.ini
 dist/
 out/
+__pycache__/
+*.pyc
+server/update-server/data/

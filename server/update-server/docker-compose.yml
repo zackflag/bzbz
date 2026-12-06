@@ -1,0 +1,14 @@
+services:
+  bzbz-update-server:
+    build: .
+    container_name: bzbz-update-server
+    restart: unless-stopped
+    ports:
+      - "8181:8181"
+    environment:
+      BZBZ_HOST: "0.0.0.0"
+      BZBZ_PORT: "8181"
+      BZBZ_PUBLIC_BASE_URL: "http://47.100.78.241:8181"
+      BZBZ_ADMIN_PASSWORD: "${BZBZ_ADMIN_PASSWORD:-change_this_password}"
+    volumes:
+      - ./data:/app/data

@@ -874,6 +874,34 @@ class AppPrefs(context: Context) {
         get() = prefs.getLong(KEY_GAIA_VGATE_V_VOUCHER_SAVED_AT_MS, -1L)
         set(value) = prefs.edit().putLong(KEY_GAIA_VGATE_V_VOUCHER_SAVED_AT_MS, value).apply()
 
+    var autoUpdateCheckEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_UPDATE_CHECK_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_UPDATE_CHECK_ENABLED, value).apply()
+
+    var autoUpdateIgnoredVersionName: String?
+        get() = prefs.getString(KEY_AUTO_UPDATE_IGNORED_VERSION_NAME, null)?.trim()?.takeIf { it.isNotBlank() }
+        set(value) {
+            val cleaned = value?.trim()?.takeIf { it.isNotBlank() }
+            if (cleaned == null) {
+                prefs.edit().remove(KEY_AUTO_UPDATE_IGNORED_VERSION_NAME).apply()
+            } else {
+                prefs.edit().putString(KEY_AUTO_UPDATE_IGNORED_VERSION_NAME, cleaned).apply()
+            }
+        }
+
+    var updateServerBaseUrl: String
+        get() =
+            normalizeUpdateServerBaseUrl(prefs.getString(KEY_UPDATE_SERVER_BASE_URL, null))
+                ?: DEFAULT_UPDATE_SERVER_BASE_URL
+        set(value) {
+            val normalized = normalizeUpdateServerBaseUrl(value) ?: DEFAULT_UPDATE_SERVER_BASE_URL
+            if (normalized == DEFAULT_UPDATE_SERVER_BASE_URL) {
+                prefs.edit().remove(KEY_UPDATE_SERVER_BASE_URL).apply()
+            } else {
+                prefs.edit().putString(KEY_UPDATE_SERVER_BASE_URL, normalized).apply()
+            }
+        }
+
     fun addSearchHistory(keyword: String, maxSize: Int = 20) {
         val k = keyword.trim()
         if (k.isBlank()) return
@@ -1141,6 +1169,9 @@ class AppPrefs(context: Context) {
         private const val KEY_SEARCH_HISTORY = "search_history"
         private const val KEY_GAIA_VGATE_V_VOUCHER = "gaia_vgate_v_voucher"
         private const val KEY_GAIA_VGATE_V_VOUCHER_SAVED_AT_MS = "gaia_vgate_v_voucher_saved_at_ms"
+        private const val KEY_AUTO_UPDATE_CHECK_ENABLED = "auto_update_check_enabled"
+        private const val KEY_AUTO_UPDATE_IGNORED_VERSION_NAME = "auto_update_ignored_version_name"
+        private const val KEY_UPDATE_SERVER_BASE_URL = "update_server_base_url"
 
         private val CREDENTIAL_KEYS: Set<String> =
             setOf(
@@ -1278,6 +1309,7 @@ class AppPrefs(context: Context) {
 
         const val DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL = "https://bsbsb.top"
         const val FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL = "http://154.222.28.109"
+        const val DEFAULT_UPDATE_SERVER_BASE_URL = "http://47.100.78.241:8181"
 
         const val PLAYER_VIDEOSHOT_PREVIEW_SIZE_OFF = "off"
         const val PLAYER_VIDEOSHOT_PREVIEW_SIZE_SMALL = "small"
@@ -1391,6 +1423,8 @@ class AppPrefs(context: Context) {
             if (url.query != null || url.fragment != null) return null
             return url.toString().trimEnd('/')
         }
+
+        fun normalizeUpdateServerBaseUrl(raw: String?): String? = normalizePlayerAutoSkipServerBaseUrl(raw)
 
         fun normalizeThemePreset(value: String?): String {
             return when (value?.trim()) {

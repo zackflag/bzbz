@@ -504,6 +504,19 @@ class SettingsRenderer(
                     SettingEntry(SettingId.LogTag, "日志标签", "BLBL", "用于 Logcat 过滤"),
                     SettingEntry(SettingId.ExportLogs, "导出日志", "保存文件", null),
                     playerKernelEntry(),
+                    SettingEntry(
+                        SettingId.AutoUpdateCheckEnabled,
+                        "自动检查更新",
+                        if (prefs.autoUpdateCheckEnabled) "开" else "关",
+                        "启动时后台检查，有新版本才提示",
+                    ),
+                    aboutUpdateEntry(),
+                    SettingEntry(
+                        SettingId.UpdateServerBaseUrl,
+                        "更新服务器地址",
+                        prefs.updateServerBaseUrl,
+                        "点击修改自建更新服务器地址",
+                    ),
                 )
 
             "设备信息" ->
@@ -554,6 +567,33 @@ class SettingsRenderer(
     private fun cacheSizeText(): String {
         val size = state.cacheSizeBytes ?: return "-"
         return SettingsText.formatBytes(size)
+    }
+
+    private fun aboutUpdateEntry(): SettingEntry {
+        val currentVersion = BuildConfig.VERSION_NAME
+        val title = "检查更新"
+        val defaultDesc = "检查新版本并下载安装"
+        return when (val checkState = state.updateCheckState) {
+            UpdateCheckState.Idle -> SettingEntry(SettingId.CheckUpdate, title, "点击检查", defaultDesc)
+            UpdateCheckState.Checking -> SettingEntry(SettingId.CheckUpdate, title, "检查中…", "正在获取更新信息…")
+
+            is UpdateCheckState.Latest ->
+                SettingEntry(
+                    SettingId.CheckUpdate,
+                    title,
+                    "已是最新版",
+                    "当前：$currentVersion / 最新：${checkState.latestVersion}",
+                )
+
+            is UpdateCheckState.UpdateAvailable ->
+                SettingEntry(SettingId.CheckUpdate, title, "新版本 ${checkState.latestVersion}", "当前：$currentVersion，点击更新")
+
+            is UpdateCheckState.Error -> {
+                val msg = checkState.message.trim().take(80)
+                val desc = if (msg.isBlank()) "检查失败，点击重试" else "检查失败，点击重试（$msg）"
+                SettingEntry(SettingId.CheckUpdate, title, "检查失败", desc)
+            }
+        }
     }
 
     private fun focusRightById(id: SettingId): Boolean {

@@ -39,6 +39,8 @@ import blbl.cat3399.core.ui.dispatchToAncestorDpadItemKeyHandler
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.popup.PopupHandle
 import blbl.cat3399.core.ui.popup.PopupHost
+import blbl.cat3399.core.update.ApkUpdateFlow
+import blbl.cat3399.core.update.ApkUpdater
 import blbl.cat3399.databinding.ActivityMainBinding
 import blbl.cat3399.databinding.DialogUserInfoBinding
 import blbl.cat3399.feature.following.FollowingListActivity
@@ -68,6 +70,11 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
     private var focusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
     private var disclaimerPopup: PopupHandle? = null
     private var crashPromptPopup: PopupHandle? = null
+    private var autoUpdatePromptPopup: PopupHandle? = null
+    private var autoUpdateCheckStarted: Boolean = false
+    private var autoUpdatePromptShownVersion: String? = null
+    private var pendingAutoUpdate: ApkUpdater.RemoteUpdate? = null
+    private var autoUpdateCheckJob: Job? = null
     private lateinit var userInfoOverlay: DialogUserInfoBinding
     private val userInfoReturnFocus = FocusReturn()
     private var userInfoLoadJob: Job? = null
@@ -183,6 +190,7 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
 
         refreshSidebarUser()
         showFirstLaunchDisclaimerIfNeeded()
+        maybeStartAutoUpdateCheck()
     }
 
     private fun resolveLaunchNavId(): Int {
@@ -209,6 +217,7 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
             }
         }
         showLastCrashPromptIfNeeded()
+        showAutoUpdatePromptIfReady()
     }
 
     override fun onPause() {
@@ -878,6 +887,7 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
                 onDismiss = {
                     disclaimerPopup = null
                     if (!BiliClient.prefs.disclaimerAccepted && !isChangingConfigurations) finish()
+                    maybeStartAutoUpdateCheck()
                 },
             )
     }
@@ -901,8 +911,62 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
                 onPositive = { startActivity(Intent(this, SettingsActivity::class.java)) },
                 onDismiss = {
                     crashPromptPopup = null
+                    showAutoUpdatePromptIfReady()
                 },
             )
+    }
+
+    private fun maybeStartAutoUpdateCheck() {
+        if (!BiliClient.prefs.disclaimerAccepted) return
+        if (!BiliClient.prefs.autoUpdateCheckEnabled) return
+        if (autoUpdateCheckStarted || autoUpdateCheckJob?.isActive == true) return
+
+        autoUpdateCheckStarted = true
+        autoUpdateCheckJob =
+            lifecycleScope.launch {
+                try {
+                    val update = ApkUpdater.fetchLatestUpdate()
+                    if (isFinishing || isDestroyed) return@launch
+                    if (!ApkUpdater.isRemoteNewer(update)) return@launch
+                    if (BiliClient.prefs.autoUpdateIgnoredVersionName == update.versionName) return@launch
+                    pendingAutoUpdate = update
+                    showAutoUpdatePromptIfReady()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.w("Update", "auto update check failed", t)
+                }
+            }
+    }
+
+    private fun showAutoUpdatePromptIfReady() {
+        if (isFinishing || isDestroyed) return
+        if (!BiliClient.prefs.autoUpdateCheckEnabled) return
+        if (!BiliClient.prefs.disclaimerAccepted) return
+        if (disclaimerPopup?.isShowing == true) return
+        if (crashPromptPopup?.isShowing == true) return
+        if (autoUpdatePromptPopup?.isShowing == true) return
+
+        val update = pendingAutoUpdate ?: return
+        if (!ApkUpdater.isRemoteNewer(update)) return
+        if (BiliClient.prefs.autoUpdateIgnoredVersionName == update.versionName) return
+        if (autoUpdatePromptShownVersion == update.versionName) return
+        autoUpdatePromptShownVersion = update.versionName
+
+        autoUpdatePromptPopup =
+            ApkUpdateFlow.showUpdatePrompt(
+                activity = this,
+                update = update,
+                onSkipVersion = { pendingAutoUpdate = null },
+                onDismiss = {
+                    autoUpdatePromptPopup = null
+                },
+            ) { selectedUpdate ->
+                ApkUpdateFlow.startDownloadAndInstall(
+                    activity = this,
+                    selectedUpdate = selectedUpdate,
+                )
+            }
     }
 
     private fun refreshSidebarUser() {

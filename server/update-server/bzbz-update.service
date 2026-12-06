@@ -1,0 +1,19 @@
+[Unit]
+Description=bzbz Android APK Update Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bzbz-update-server
+Environment="BZBZ_HOST=0.0.0.0"
+Environment="BZBZ_PORT=8181"
+Environment="BZBZ_PUBLIC_BASE_URL=http://47.100.78.241:8181"
+Environment="BZBZ_DATA_DIR=/opt/bzbz-update-server/data"
+Environment="BZBZ_ADMIN_PASSWORD=change_this_password"
+ExecStart=/usr/bin/python3 /opt/bzbz-update-server/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
