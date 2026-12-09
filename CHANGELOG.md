@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 1.1.0
+
+1. 新增「首页推荐来源」独立设置（支持跟随当前接口 / Web 端 / App 端 / 桌面端 PC 参数，未登录 App 端自动降级 Web 端，切换返回首页自动刷新）
+2. 新增「视频 CDN 节点」选择（支持自动 / 备用 URL 及多云镜像节点）、PCDN / MCDN 过滤开关与面向 TV 遥控器优化的「CDN 测速」弹窗
+3. 新增 Media3 超分辨率（禁用 / 效率 CAS 锐化 / 画质 FSR 1.0 EASU+RCAS，仅 ExoPlayer 生效，HDR/杜比视界、4K 原画及 GPU 异常自动旁路）
+4. 构建系统自动将带版本号的 APK 成果物输出至 `app/dist/` 目录
+
 ## 1.0.0
 
 基于上游 `cat3399/blbl` (`8aac673`) 二次开发的 `bzbz`（`blbl.flagz`）首个正式版：

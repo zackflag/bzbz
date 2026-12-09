@@ -29,8 +29,8 @@ Set-Content -Path $propsPath -Value $propsLines -Encoding UTF8
 $changelog = Get-Content -Path $changelogPath -Raw -Encoding UTF8
 if ($changelog -notmatch "(?m)^## $([regex]::Escape($clean))\s*$") {
     $today = Get-Date -Format "yyyy-MM-dd"
-    $header = "# CHANGELOG`r`n`r`n## $clean ($today)`r`n`r`n1. TODO: 填写本版本更新说明`r`n"
-    $updated = $changelog -replace '^# CHANGELOG\s*\r?\n\s*\r?\n', $header + "`r`n"
+    $header = "# CHANGELOG`r`n`r`n## $clean ($today)`r`n`r`n1. TODO: 填写本版本更新说明`r`n`r`n"
+    $updated = $changelog -replace '^# CHANGELOG\s*\r?\n\s*\r?\n', $header
     Set-Content -Path $changelogPath -Value $updated -Encoding UTF8 -NoNewline
 }
 
