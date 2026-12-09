@@ -6,6 +6,7 @@ import blbl.cat3399.feature.player.danmaku.DanmakuSessionSettings
 import blbl.cat3399.feature.player.danmaku.DanmakuFontWeight
 import blbl.cat3399.feature.player.danmaku.DanmakuLaneDensity
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionMode
 import org.json.JSONObject
 
 data class SegmentMark(
@@ -157,6 +158,7 @@ internal data class PlayerSessionSettings(
     val danmaku: DanmakuSessionSettings,
     val debugEnabled: Boolean,
     val engineKind: PlayerEngineKind,
+    val superResolutionMode: SuperResolutionMode = SuperResolutionMode.DISABLE,
 )
 
 internal fun PlayerSessionSettings.toEngineSwitchJsonString(): String {
@@ -189,6 +191,7 @@ internal fun PlayerSessionSettings.toEngineSwitchJsonString(): String {
             put("danmakuShowHighLikeIcon", danmaku.showHighLikeIcon)
             put("debugEnabled", debugEnabled)
             put("engineKind", engineKind.prefValue)
+            put("superResolutionMode", superResolutionMode.prefValue)
         }
     return obj.toString()
 }
@@ -252,6 +255,7 @@ internal fun PlayerSessionSettings.restoreFromEngineSwitchJsonString(raw: String
     val danShowHighLikeIcon = obj.optBoolean("danmakuShowHighLikeIcon", danmaku.showHighLikeIcon)
     val dbg = obj.optBoolean("debugEnabled", debugEnabled)
     val restoredEngineKind = PlayerEngineKind.fromPrefValue(obj.optString("engineKind", engineKind.prefValue))
+    val restoredSrMode = SuperResolutionMode.fromPrefValue(obj.optString("superResolutionMode", superResolutionMode.prefValue))
 
     return copy(
         playbackSpeed = speed,
@@ -283,5 +287,6 @@ internal fun PlayerSessionSettings.restoreFromEngineSwitchJsonString(raw: String
             ),
         debugEnabled = dbg,
         engineKind = restoredEngineKind,
+        superResolutionMode = restoredSrMode,
     )
 }

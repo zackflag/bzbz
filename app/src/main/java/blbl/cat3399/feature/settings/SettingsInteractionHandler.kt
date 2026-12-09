@@ -27,6 +27,10 @@ import blbl.cat3399.core.io.DocumentPickerContract
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.log.LogExporter
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.net.CdnNodeSpeedResult
+import blbl.cat3399.core.net.CdnSpeedTestStatus
+import blbl.cat3399.core.net.CdnSpeedTester
+import blbl.cat3399.core.net.VideoCdnNode
 import blbl.cat3399.core.prefs.AppConfigBackup
 import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.prefs.CustomPageConfig
@@ -41,6 +45,7 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.popup.PopupAction
 import blbl.cat3399.core.ui.popup.PopupActionRole
+import blbl.cat3399.core.ui.popup.PopupModalSizing
 import blbl.cat3399.core.update.ApkUpdateFlow
 import blbl.cat3399.core.update.ApkUpdater
 import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
@@ -98,6 +103,7 @@ class SettingsInteractionHandler(
     private var clearCacheJob: Job? = null
     private var cacheSizeJob: Job? = null
     private var configTransferJob: Job? = null
+    private var cdnSpeedTestJob: Job? = null
     private var pendingDocumentExport: PendingDocumentExport? = null
 
     fun onSectionShown(sectionName: String) {
@@ -672,6 +678,29 @@ class SettingsInteractionHandler(
                 }
             }
 
+            SettingId.HomeRecommendSource -> {
+                val options =
+                    listOf(
+                        AppPrefs.HOME_RCMD_FOLLOW_API to "跟随当前接口（默认）",
+                        AppPrefs.HOME_RCMD_WEB to "Web 端",
+                        AppPrefs.HOME_RCMD_APP to "App 端",
+                        AppPrefs.HOME_RCMD_DESKTOP to "桌面端 / PC",
+                    )
+                val checked = options.indexOfFirst { it.first == prefs.homeRecommendSource }.coerceAtLeast(0)
+                showChoiceDialog(
+                    title = "首页推荐来源",
+                    items = options.map { it.second },
+                    checkedIndex = checked,
+                ) { selected ->
+                    val key = options.firstOrNull { it.second == selected }?.first ?: AppPrefs.HOME_RCMD_FOLLOW_API
+                    prefs.homeRecommendSource = key
+                    if (key == AppPrefs.HOME_RCMD_APP && !prefs.hasAppAuthSession()) {
+                        AppToast.showLong(activity, "未检测到 App 登录凭证，首页推荐将自动降级为 Web 端")
+                    }
+                    renderer.refreshSection(entry.id)
+                }
+            }
+
             SettingId.UserAgent -> showUserAgentDialog(state.currentSectionIndex, entry.id)
             SettingId.Ipv4OnlyEnabled -> {
                 prefs.ipv4OnlyEnabled = !prefs.ipv4OnlyEnabled
@@ -1152,6 +1181,30 @@ class SettingsInteractionHandler(
                 renderer.refreshSection(entry.id)
             }
 
+            SettingId.VideoCdnNode -> {
+                val nodes = VideoCdnNode.entries
+                val current = VideoCdnNode.fromPrefValue(prefs.videoCdnNode)
+                val checked = nodes.indexOf(current).coerceAtLeast(0)
+                showChoiceDialog(
+                    title = "视频 CDN 节点",
+                    items = nodes.map { it.label },
+                    checkedIndex = checked,
+                ) { selected ->
+                    val picked = nodes.firstOrNull { it.label == selected } ?: VideoCdnNode.AUTO
+                    prefs.videoCdnNode = picked.prefValue
+                    renderer.refreshSection(entry.id)
+                }
+            }
+
+            SettingId.DisablePcdnMcdn -> {
+                prefs.disablePcdnMcdn = !prefs.disablePcdnMcdn
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.CdnSpeedTest -> {
+                showCdnSpeedTestDialog(entry.id)
+            }
+
             SettingId.PlayerCdnPreference -> {
                 val options =
                     listOf(
@@ -1308,6 +1361,27 @@ class SettingsInteractionHandler(
                     current = prefs.playerPreferredCodec,
                 ) { selected ->
                     prefs.playerPreferredCodec = selected
+                    renderer.refreshSection(entry.id)
+                }
+            }
+
+            SettingId.PlayerSuperResolution -> {
+                val options = blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.entries
+                val current = blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.fromPrefValue(prefs.playerSuperResolution)
+                val checked = options.indexOf(current).coerceAtLeast(0)
+                showChoiceDialog(
+                    title = "超分辨率（仅 ExoPlayer）",
+                    items = options.map { it.label },
+                    checkedIndex = checked,
+                ) { selected ->
+                    val picked = options.firstOrNull { it.label == selected }
+                        ?: blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.DISABLE
+                    prefs.playerSuperResolution = picked.prefValue
+                    if (prefs.playerEngineKind == AppPrefs.PLAYER_ENGINE_IJK &&
+                        picked != blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.DISABLE
+                    ) {
+                        AppToast.showLong(activity, "当前使用 IjkPlayer 内核，超分辨率将在切回 ExoPlayer 后生效")
+                    }
                     renderer.refreshSection(entry.id)
                 }
             }
@@ -2682,6 +2756,189 @@ class SettingsInteractionHandler(
             }
         }
         return total.coerceAtLeast(0L)
+    }
+
+    private fun showCdnSpeedTestDialog(focusId: SettingId) {
+        val prefs = BiliClient.prefs
+        var dialogDismissed = false
+        var selectedPref = prefs.videoCdnNode
+        var btnToggleRef: View? = null
+        var tvToggleRef: TextView? = null
+        var tvStatusRef: TextView? = null
+        var adapterRef: CdnSpeedTestAdapter? = null
+
+        fun updateRunningUi(isRunning: Boolean) {
+            tvToggleRef?.text = if (isRunning) "停止测速" else "开始测速"
+        }
+
+        fun stopSpeedTest(statusHint: String? = null) {
+            cdnSpeedTestJob?.cancel()
+            cdnSpeedTestJob = null
+            updateRunningUi(false)
+            if (!statusHint.isNullOrBlank()) {
+                tvStatusRef?.text = statusHint
+            }
+        }
+
+        fun startSpeedTest() {
+            stopSpeedTest()
+            updateRunningUi(true)
+            tvStatusRef?.text = "正在获取测试视频流…"
+            cdnSpeedTestJob =
+                activity.lifecycleScope.launch {
+                    try {
+                        CdnSpeedTester.runSpeedTest().collect { progress ->
+                            if (dialogDismissed || activity.isFinishing || activity.isDestroyed) return@collect
+                            adapterRef?.submit(progress.results, selectedPref)
+                            tvStatusRef?.text =
+                                when {
+                                    !progress.errorMessage.isNullOrBlank() -> "测速失败：${progress.errorMessage}"
+                                    progress.running -> {
+                                        val sourceHint = progress.sourceLabel?.let { " · $it" }.orEmpty()
+                                        "测速中 (${progress.completedCount}/${progress.totalCount})$sourceHint"
+                                    }
+                                    else -> {
+                                        val best = progress.results.firstOrNull { it.status == CdnSpeedTestStatus.SUCCESS }
+                                        if (best != null) {
+                                            "测速完成，最快：${best.node.prefValue} (${String.format(Locale.US, "%.2f MB/s", best.speedMBps ?: 0.0)})"
+                                        } else {
+                                            "测速完成，所有节点均未成功，请检查网络"
+                                        }
+                                    }
+                                }
+                            if (!progress.running) {
+                                updateRunningUi(false)
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (!dialogDismissed && !activity.isFinishing && !activity.isDestroyed) {
+                            tvStatusRef?.text = "测速异常：${t.message ?: t.javaClass.simpleName}"
+                            updateRunningUi(false)
+                        }
+                    } finally {
+                        if (!dialogDismissed && cdnSpeedTestJob?.isActive != true) {
+                            updateRunningUi(false)
+                        }
+                    }
+                }
+        }
+
+        AppPopup.custom(
+            context = activity,
+            title = "CDN 测速",
+            cancelable = true,
+            actions = listOf(PopupAction(role = PopupActionRole.NEGATIVE, text = "关闭")),
+            preferredActionRole = PopupActionRole.NEGATIVE,
+            autoFocus = false,
+            modalSizing = PopupModalSizing(widthRatio = 0.90f, maxWidthDp = 640f, maxHeightRatio = 0.90f),
+            onModalAttached = {
+                btnToggleRef?.post { btnToggleRef?.requestFocus() }
+            },
+            onDismiss = {
+                dialogDismissed = true
+                stopSpeedTest()
+                renderer.refreshSection(focusId)
+            },
+        ) { dialogContext ->
+            val root = LayoutInflater.from(dialogContext).inflate(R.layout.dialog_cdn_speed_test, null, false)
+            val btnToggle = root.findViewById<View>(R.id.btn_toggle_test)
+            val tvToggle = root.findViewById<TextView>(R.id.tv_toggle_test)
+            val tvStatus = root.findViewById<TextView>(R.id.tv_status)
+            val recycler = root.findViewById<RecyclerView>(R.id.recycler)
+
+            btnToggleRef = btnToggle
+            tvToggleRef = tvToggle
+            tvStatusRef = tvStatus
+
+            val adapter =
+                CdnSpeedTestAdapter(
+                    onItemClick = { item ->
+                        selectedPref = item.node.prefValue
+                        prefs.videoCdnNode = selectedPref
+                        adapterRef?.submit(adapterRef?.currentItems().orEmpty(), selectedPref)
+                        AppToast.show(activity, "已设置视频 CDN 节点：${item.node.label}")
+                        renderer.refreshSection(SettingId.VideoCdnNode)
+                    },
+                )
+            adapterRef = adapter
+            recycler.layoutManager = LinearLayoutManager(dialogContext)
+            recycler.adapter = adapter
+            (recycler.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
+            adapter.submit(
+                VideoCdnNode.speedTestNodes.map { CdnNodeSpeedResult(node = it) },
+                selectedPref,
+            )
+
+            btnToggle.setOnClickListener {
+                if (cdnSpeedTestJob?.isActive == true) {
+                    stopSpeedTest("已停止测速（可点击节点应用已测结果）")
+                } else {
+                    startSpeedTest()
+                }
+            }
+            root
+        }
+    }
+
+    private class CdnSpeedTestAdapter(
+        private val onItemClick: (CdnNodeSpeedResult) -> Unit,
+    ) : RecyclerView.Adapter<CdnSpeedTestAdapter.Vh>() {
+        private var items: List<CdnNodeSpeedResult> = emptyList()
+        private var selectedPrefValue: String = AppPrefs.VIDEO_CDN_NODE_AUTO
+
+        fun currentItems(): List<CdnNodeSpeedResult> = items
+
+        fun submit(newItems: List<CdnNodeSpeedResult>, selectedPref: String) {
+            items = newItems
+            selectedPrefValue = selectedPref
+            notifyDataSetChanged()
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Vh {
+            val view = LayoutInflater.from(parent.context).inflate(R.layout.item_cdn_speed_test, parent, false)
+            return Vh(view, onItemClick)
+        }
+
+        override fun onBindViewHolder(holder: Vh, position: Int) {
+            val item = items[position]
+            holder.bind(item, item.node.prefValue == selectedPrefValue)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        class Vh(
+            itemView: View,
+            private val onItemClick: (CdnNodeSpeedResult) -> Unit,
+        ) : RecyclerView.ViewHolder(itemView) {
+            private val tvName: TextView = itemView.findViewById(R.id.tv_name)
+            private val tvLatency: TextView = itemView.findViewById(R.id.tv_latency)
+            private val tvSpeed: TextView = itemView.findViewById(R.id.tv_speed)
+            private var currentItem: CdnNodeSpeedResult? = null
+
+            init {
+                itemView.setOnClickListener {
+                    currentItem?.let(onItemClick)
+                }
+            }
+
+            fun bind(item: CdnNodeSpeedResult, isSelected: Boolean) {
+                currentItem = item
+                tvName.text = if (isSelected) "✓ ${item.node.label}" else item.node.label
+                tvLatency.text = item.ttfbMs?.let { "${it} ms" } ?: "-"
+                tvSpeed.text =
+                    when (item.status) {
+                        CdnSpeedTestStatus.PENDING -> "待测速"
+                        CdnSpeedTestStatus.RUNNING -> "测速中…"
+                        CdnSpeedTestStatus.SUCCESS -> {
+                            val mbps = item.speedMBps ?: 0.0
+                            String.format(Locale.US, "%.2f MB/s", mbps)
+                        }
+                        CdnSpeedTestStatus.FAILED -> item.error ?: "失败"
+                    }
+            }
+        }
     }
 
     private fun showUpdateServerBaseUrlDialog(sectionIndex: Int, focusId: SettingId) {

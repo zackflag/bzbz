@@ -192,6 +192,14 @@ object SettingsText {
             else -> "Web"
         }
 
+    fun homeRecommendSourceText(prefValue: String): String =
+        when (AppPrefs.normalizeHomeRecommendSource(prefValue)) {
+            AppPrefs.HOME_RCMD_WEB -> "Web 端"
+            AppPrefs.HOME_RCMD_APP -> "App 端"
+            AppPrefs.HOME_RCMD_DESKTOP -> "桌面端 / PC"
+            else -> "跟随当前接口"
+        }
+
     fun uiScaleFactorText(factor: Float): String {
         val v = factor.takeIf { it.isFinite() } ?: 1.0f
         return String.format(Locale.US, "%.2fx", v)
@@ -202,6 +210,9 @@ object SettingsText {
             blbl.cat3399.core.prefs.AppPrefs.PLAYER_CDN_MCDN -> "mcdn"
             else -> "bilivideo"
         }
+
+    fun videoCdnNodeText(prefValue: String): String =
+        blbl.cat3399.core.net.VideoCdnNode.fromPrefValue(prefValue).label
 
     fun seekStepSecondsText(seconds: Int): String = "${seconds.coerceAtLeast(0)}秒"
 
@@ -239,6 +250,9 @@ object SettingsText {
             blbl.cat3399.core.prefs.AppPrefs.PLAYER_ENGINE_IJK -> "IjkPlayer"
             else -> "ExoPlayer"
         }
+
+    fun superResolutionText(prefValue: String): String =
+        blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.fromPrefValue(prefValue).label
 
     fun downKeyOsdFocusTargetText(code: String): String =
         when (code) {

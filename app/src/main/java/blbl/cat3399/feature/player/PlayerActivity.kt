@@ -67,6 +67,8 @@ import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.DanmakuShield
 import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.net.CdnUrlRewriter
+import blbl.cat3399.core.net.VideoCdnNode
 import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.ui.ActivityStackLimiter
 import blbl.cat3399.core.ui.AppToast
@@ -89,6 +91,7 @@ import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
 import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
 import blbl.cat3399.feature.player.engine.PlaybackSource
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionMode
 import blbl.cat3399.feature.settings.SettingsActivity
 import blbl.cat3399.feature.video.VideoDetailActivity
 import blbl.cat3399.feature.video.comment.VideoCommentImageViewerController
@@ -832,6 +835,7 @@ class PlayerActivity : BaseActivity() {
             ),
             debugEnabled = prefs.playerDebugEnabled,
             engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
+            superResolutionMode = SuperResolutionMode.fromPrefValue(prefs.playerSuperResolution),
         )
         if (sessionOverrideJson != null) {
             session = session.restoreFromEngineSwitchJsonString(sessionOverrideJson)
@@ -1002,6 +1006,7 @@ class PlayerActivity : BaseActivity() {
                     debug.videoInputWidth = width
                     debug.videoInputHeight = height
                     binding.videoShotPreview.setContentAspectRatio(width, height)
+                    syncEngineSuperResolution(engine, reprepareIfPlaying = false)
                     if (engine.kind != PlayerEngineKind.IjkPlayer) return
                     binding.ijkAspect.setAspectRatio(width.toFloat() / height.toFloat())
                 }
@@ -1039,6 +1044,7 @@ class PlayerActivity : BaseActivity() {
                 debug.videoInputWidth = format.width.takeIf { it > 0 }
                 debug.videoInputHeight = format.height.takeIf { it > 0 }
                 debug.videoInputFps = format.frameRate.takeIf { it > 0f }
+                syncEngineSuperResolution(engine, reprepareIfPlaying = false)
             }
 
             override fun onDroppedVideoFrames(eventTime: EventTime, droppedFrames: Int, elapsedMs: Long) {
@@ -2746,6 +2752,22 @@ class PlayerActivity : BaseActivity() {
         val candidates = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (candidates.isEmpty()) return emptyList()
 
+        val preferredNode = VideoCdnNode.fromPrefValue(BiliClient.prefs.videoCdnNode)
+        val disablePcdnMcdn = BiliClient.prefs.disablePcdnMcdn
+        val legacyOrdered =
+            if (preferredNode == VideoCdnNode.AUTO && !disablePcdnMcdn) {
+                selectLegacyCdnOrder(candidates, preference)
+            } else {
+                candidates
+            }
+        return CdnUrlRewriter.rewriteCandidates(
+            rawCandidates = legacyOrdered,
+            preferredNode = preferredNode,
+            disablePcdnMcdn = disablePcdnMcdn,
+        )
+    }
+
+    private fun selectLegacyCdnOrder(candidates: List<String>, preference: String): List<String> {
         fun hostOf(url: String): String =
             runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("").lowercase(Locale.US)
 
@@ -3160,6 +3182,7 @@ class PlayerActivity : BaseActivity() {
                         "reload commit reason=$reason seekTarget=${commitPosition ?: -1L} positionBeforePrepare=${engine.currentPosition} " +
                             "seamlessSource=${engine.isSeamlessQualitySource}",
                     )
+                    syncEngineSuperResolution(engine, reprepareIfPlaying = false)
                     engine.prepare()
                     (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
                     engine.playWhenReady = autoPlay

@@ -2,19 +2,72 @@ package blbl.cat3399.core.api.video
 
 import blbl.cat3399.core.api.ApiSourceSelector
 import blbl.cat3399.core.api.BiliApiCapability
+import blbl.cat3399.core.api.BiliApiException
 import blbl.cat3399.core.api.BiliApiSource
 import blbl.cat3399.core.api.BiliApiSourceProvider
+import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.model.VideoTag
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.api.video.app.AppVideoApi
 import blbl.cat3399.core.api.video.web.WebVideoApi
+import kotlinx.coroutines.CancellationException
 
 data class VideoRecommendRequest(
     val freshIdx: Int = 1,
     val ps: Int = 20,
     val fetchRow: Int = 1,
+    val sourceOverride: BiliApiSource? = null,
+    val webDesktopMode: Boolean = false,
 )
+
+internal object HomeRecommendSourceResolver {
+    fun resolveRequest(
+        prefValue: String?,
+        freshIdx: Int = 1,
+        ps: Int = 20,
+        fetchRow: Int = 1,
+    ): VideoRecommendRequest {
+        return when (AppPrefs.normalizeHomeRecommendSource(prefValue)) {
+            AppPrefs.HOME_RCMD_WEB ->
+                VideoRecommendRequest(
+                    freshIdx = freshIdx,
+                    ps = ps,
+                    fetchRow = fetchRow,
+                    sourceOverride = BiliApiSource.WEB,
+                    webDesktopMode = false,
+                )
+
+            AppPrefs.HOME_RCMD_APP ->
+                VideoRecommendRequest(
+                    freshIdx = freshIdx,
+                    ps = ps,
+                    fetchRow = fetchRow,
+                    sourceOverride = BiliApiSource.APP,
+                    webDesktopMode = false,
+                )
+
+            AppPrefs.HOME_RCMD_DESKTOP ->
+                VideoRecommendRequest(
+                    freshIdx = freshIdx,
+                    ps = ps.coerceAtLeast(30),
+                    fetchRow = fetchRow,
+                    sourceOverride = BiliApiSource.WEB,
+                    webDesktopMode = true,
+                )
+
+            else ->
+                VideoRecommendRequest(
+                    freshIdx = freshIdx,
+                    ps = ps,
+                    fetchRow = fetchRow,
+                    sourceOverride = null,
+                    webDesktopMode = false,
+                )
+        }
+    }
+}
 
 data class VideoRecommendPage(
     val source: BiliApiSource,
@@ -225,7 +278,7 @@ internal interface VideoSourceApi : BiliApiSourceProvider {
 internal class VideoApiSources(
     providers: List<VideoSourceApi>,
     preferredSource: () -> BiliApiSource,
-    private val hasAppAuthSession: () -> Boolean = { runCatching { BiliClient.prefs.appAuthSession != null }.getOrDefault(false) },
+    private val hasAppAuthSession: () -> Boolean = { runCatching { BiliClient.prefs.hasAppAuthSession() }.getOrDefault(false) },
 ) {
     private val selector = ApiSourceSelector(providers = providers, preferredSource = preferredSource)
     private val allProviders = providers.toList()
@@ -236,8 +289,36 @@ internal class VideoApiSources(
     suspend fun tags(request: VideoTagsRequest): VideoTagsPage =
         selector.providerFor(BiliApiCapability.VIDEO_TAGS).tags(request)
 
-    suspend fun recommend(request: VideoRecommendRequest): VideoRecommendPage =
-        selector.providerFor(BiliApiCapability.VIDEO_RECOMMEND).recommend(request)
+    suspend fun recommend(request: VideoRecommendRequest): VideoRecommendPage {
+        val provider =
+            request.sourceOverride?.let { overrideSource ->
+                allProviders.firstOrNull {
+                    it.source == overrideSource && it.supports(BiliApiCapability.VIDEO_RECOMMEND)
+                }
+            } ?: selector.providerFor(BiliApiCapability.VIDEO_RECOMMEND)
+
+        if (provider.source == BiliApiSource.APP && !hasAppAuthSession()) {
+            val webProvider = allProviders.firstOrNull { it.source == BiliApiSource.WEB && it.supports(BiliApiCapability.VIDEO_RECOMMEND) }
+            if (webProvider != null) {
+                AppLog.w("VideoApi", "recommend fallback APP -> WEB: missing app auth session")
+                return webProvider.recommend(request.copy(sourceOverride = BiliApiSource.WEB, webDesktopMode = false))
+            }
+        }
+
+        return try {
+            provider.recommend(request)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (provider.source == BiliApiSource.APP && t is BiliApiException && t.apiCode in APP_RCMD_AUTH_FALLBACK_CODES) {
+                val webProvider = allProviders.firstOrNull { it.source == BiliApiSource.WEB && it.supports(BiliApiCapability.VIDEO_RECOMMEND) }
+                if (webProvider != null) {
+                    AppLog.w("VideoApi", "recommend fallback APP -> WEB: apiCode=${t.apiCode}", t)
+                    return webProvider.recommend(request.copy(sourceOverride = BiliApiSource.WEB, webDesktopMode = false))
+                }
+            }
+            throw t
+        }
+    }
 
     suspend fun popular(request: VideoPopularRequest): VideoCardPage<VideoPopularRequest> =
         selector.providerFor(BiliApiCapability.VIDEO_POPULAR).popular(request)
@@ -297,6 +378,10 @@ internal class VideoApiSources(
                 VideoPlayKind.UGC -> BiliApiCapability.VIDEO_PLAY_URL_UGC
                 VideoPlayKind.PGC -> BiliApiCapability.VIDEO_PLAY_URL_PGC
             }
+
+    private companion object {
+        private val APP_RCMD_AUTH_FALLBACK_CODES = setOf(-101, -111, -401, -403)
+    }
 }
 
 internal object VideoApiGateway {

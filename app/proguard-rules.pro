@@ -29,3 +29,13 @@
 # Without this, release (R8) obfuscation can make `libijkplayer.so` fail to bind and crash on startup.
 -keep class tv.danmaku.ijk.** { *; }
 -keep class com.debugly.ijkplayer.** { *; }
+
+# ExoPlayerImpl.setVideoEffects() resolves SingleInputVideoGraph$Factory via Class.forName reflection.
+-keep class androidx.media3.effect.SingleInputVideoGraph$Factory {
+    public <init>(androidx.media3.common.VideoFrameProcessor$Factory);
+}
+-keep class androidx.media3.effect.DefaultVideoFrameProcessor$Factory { *; }
+-keep class androidx.media3.effect.DefaultVideoFrameProcessor$Factory$Builder { *; }
+-keep class * implements androidx.media3.effect.GlEffect { *; }
+-keep class * extends androidx.media3.effect.BaseGlShaderProgram { *; }
+-keep class blbl.cat3399.feature.player.engine.superres.** { *; }

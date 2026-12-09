@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.SystemClock
 import android.view.Surface
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
+import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -46,6 +48,12 @@ import blbl.cat3399.feature.player.CdnFailoverDataSourceFactory
 import blbl.cat3399.feature.player.CdnFailoverState
 import blbl.cat3399.feature.player.DebugStreamKind
 import blbl.cat3399.feature.player.Playable
+import blbl.cat3399.feature.player.engine.superres.CasSharpenGlEffect
+import blbl.cat3399.feature.player.engine.superres.FsrUpscaleEffects
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionBypassReason
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionDecision
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionGuard
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionMode
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -121,9 +129,19 @@ internal class ExoPlayerEngine(
     private var qualitySwitchStartedAtMs: Long = 0L
     private var qualitySwitchStartedPositionMs: Long = 0L
     private var qualitySwitchFormatChangedAtMs: Long = 0L
+    private val reqGlEsVersion: Int =
+        runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.deviceConfigurationInfo?.reqGlEsVersion ?: SuperResolutionGuard.MIN_GLES_VERSION
+        }.getOrDefault(SuperResolutionGuard.MIN_GLES_VERSION)
+    private var superResolutionRuntimeDisabled: Boolean = false
+    private var lastSuperResolutionDecision: SuperResolutionDecision =
+        SuperResolutionDecision.Bypass(SuperResolutionBypassReason.DISABLED)
+    private var appliedEffectSignature: String? = null
+    private var appliedEffectsActive: Boolean = false
 
     override val kind: PlayerEngineKind = PlayerEngineKind.ExoPlayer
-    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = true)
+    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = true, superResolutionSupported = true)
 
     override val playbackState: Int
         get() = exoPlayer.playbackState
@@ -159,6 +177,81 @@ internal class ExoPlayerEngine(
 
     override fun setPlaybackSpeed(speed: Float) {
         exoPlayer.setPlaybackSpeed(speed)
+    }
+
+    override fun currentSuperResolutionDecision(): SuperResolutionDecision = lastSuperResolutionDecision
+
+    override fun setSuperResolution(
+        mode: SuperResolutionMode,
+        isHdrOrDolby: Boolean,
+        videoWidth: Int,
+        videoHeight: Int,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ): SuperResolutionDecision {
+        val format = exoPlayer.videoFormat
+        val detectedHdr =
+            isHdrOrDolby ||
+                (format != null &&
+                    (ColorInfo.isTransferHdr(format.colorInfo) ||
+                        MimeTypes.VIDEO_DOLBY_VISION == format.sampleMimeType))
+        val effectiveVideoWidth = videoWidth.takeIf { it > 0 } ?: format?.width?.takeIf { it > 0 } ?: exoPlayer.videoSize.width
+        val effectiveVideoHeight = videoHeight.takeIf { it > 0 } ?: format?.height?.takeIf { it > 0 } ?: exoPlayer.videoSize.height
+
+        val decision =
+            SuperResolutionGuard.evaluate(
+                mode = mode,
+                engineSupported = capabilities.superResolutionSupported,
+                reqGlEsVersion = reqGlEsVersion,
+                isHdrOrDolby = detectedHdr,
+                videoWidth = effectiveVideoWidth,
+                videoHeight = effectiveVideoHeight,
+                viewportWidth = viewportWidth,
+                viewportHeight = viewportHeight,
+                runtimeDisabled = superResolutionRuntimeDisabled,
+            )
+        lastSuperResolutionDecision = decision
+
+        val nextSignature =
+            when (decision) {
+                is SuperResolutionDecision.Apply ->
+                    when (decision.mode) {
+                        SuperResolutionMode.DISABLE -> "NONE"
+                        SuperResolutionMode.EFFICIENCY -> "CAS"
+                        SuperResolutionMode.QUALITY -> "FSR:${viewportWidth}x$viewportHeight"
+                    }
+                is SuperResolutionDecision.Bypass -> "NONE"
+            }
+
+        if (nextSignature != appliedEffectSignature) {
+            val effects: List<Effect> =
+                when (decision) {
+                    is SuperResolutionDecision.Apply ->
+                        when (decision.mode) {
+                            SuperResolutionMode.DISABLE -> emptyList()
+                            SuperResolutionMode.EFFICIENCY -> listOf(CasSharpenGlEffect())
+                            SuperResolutionMode.QUALITY ->
+                                FsrUpscaleEffects.build(
+                                    viewportWidth = viewportWidth,
+                                    viewportHeight = viewportHeight,
+                                )
+                        }
+                    is SuperResolutionDecision.Bypass -> emptyList()
+                }
+            runCatching {
+                exoPlayer.setVideoEffects(effects)
+                appliedEffectSignature = nextSignature
+                appliedEffectsActive = effects.isNotEmpty()
+            }.onFailure { throwable ->
+                superResolutionRuntimeDisabled = true
+                lastSuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.RUNTIME_ERROR)
+                appliedEffectSignature = "NONE"
+                appliedEffectsActive = false
+                AppLog.w("SuperRes", "setVideoEffects failed; bypassed for session", throwable)
+                runCatching { exoPlayer.setVideoEffects(emptyList()) }
+            }
+        }
+        return lastSuperResolutionDecision
     }
 
     override val isSeamlessQualitySource: Boolean
@@ -229,6 +322,26 @@ internal class ExoPlayerEngine(
         exoPlayer.addListener(
             object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    if (
+                        !superResolutionRuntimeDisabled &&
+                        appliedEffectsActive &&
+                        (error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+                            error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED)
+                    ) {
+                        superResolutionRuntimeDisabled = true
+                        lastSuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.RUNTIME_ERROR)
+                        appliedEffectSignature = "NONE"
+                        appliedEffectsActive = false
+                        val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val pwr = exoPlayer.playWhenReady
+                        AppLog.w("SuperRes", "frame processor error (${error.errorCodeName}); disabling SR and retrying playback", error)
+                        runCatching { exoPlayer.stop() }
+                        runCatching { exoPlayer.setVideoEffects(emptyList()) }
+                        if (resumePos > 0L) exoPlayer.seekTo(resumePos)
+                        exoPlayer.playWhenReady = pwr
+                        exoPlayer.prepare()
+                        return
+                    }
                     listeners.forEach { it.onPlayerError(error) }
                 }
 

@@ -39,6 +39,8 @@ class AppPrefs(context: Context) {
             editor.apply()
         }
 
+    fun hasAppAuthSession(): Boolean = !appAuthSession?.accessKey.isNullOrBlank()
+
     var webCookieRefreshCheckedEpochDay: Long
         get() = prefs.getLong(KEY_WEB_COOKIE_REFRESH_CHECKED_EPOCH_DAY, -1L)
         set(value) = prefs.edit().putLong(KEY_WEB_COOKIE_REFRESH_CHECKED_EPOCH_DAY, value).apply()
@@ -135,6 +137,10 @@ class AppPrefs(context: Context) {
     var apiSource: String
         get() = normalizeApiSource(prefs.getString(KEY_API_SOURCE, API_SOURCE_WEB))
         set(value) = prefs.edit().putString(KEY_API_SOURCE, normalizeApiSource(value)).apply()
+
+    var homeRecommendSource: String
+        get() = normalizeHomeRecommendSource(prefs.getString(KEY_HOME_RECOMMEND_SOURCE, HOME_RCMD_FOLLOW_API))
+        set(value) = prefs.edit().putString(KEY_HOME_RECOMMEND_SOURCE, normalizeHomeRecommendSource(value)).apply()
 
     var ipv4OnlyEnabled: Boolean
         get() = prefs.getBoolean(KEY_IPV4_ONLY_ENABLED, false)
@@ -330,6 +336,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getString(KEY_PLAYER_CODEC, "AVC") ?: "AVC"
         set(value) = prefs.edit().putString(KEY_PLAYER_CODEC, value).apply()
 
+    var playerSuperResolution: String
+        get() = normalizePlayerSuperResolution(prefs.getString(KEY_PLAYER_SUPER_RESOLUTION, PLAYER_SUPER_RESOLUTION_DISABLE))
+        set(value) = prefs.edit().putString(KEY_PLAYER_SUPER_RESOLUTION, normalizePlayerSuperResolution(value)).apply()
+
     var playerSeamlessQualitySwitchEnabled: Boolean
         get() = prefs.getBoolean(KEY_PLAYER_SEAMLESS_QUALITY_SWITCH_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_PLAYER_SEAMLESS_QUALITY_SWITCH_ENABLED, value).apply()
@@ -409,6 +419,14 @@ class AppPrefs(context: Context) {
     var playerCdnPreference: String
         get() = prefs.getString(KEY_PLAYER_CDN_PREFERENCE, PLAYER_CDN_BILIVIDEO) ?: PLAYER_CDN_BILIVIDEO
         set(value) = prefs.edit().putString(KEY_PLAYER_CDN_PREFERENCE, value).apply()
+
+    var videoCdnNode: String
+        get() = normalizeVideoCdnNode(prefs.getString(KEY_VIDEO_CDN_NODE, VIDEO_CDN_NODE_AUTO))
+        set(value) = prefs.edit().putString(KEY_VIDEO_CDN_NODE, normalizeVideoCdnNode(value)).apply()
+
+    var disablePcdnMcdn: Boolean
+        get() = prefs.getBoolean(KEY_DISABLE_PCDN_MCDN, false)
+        set(value) = prefs.edit().putBoolean(KEY_DISABLE_PCDN_MCDN, value).apply()
 
     /**
      * When enabled, try to rewrite live m3u8 urls to remove Bilibili's transcoding suffix
@@ -1079,6 +1097,7 @@ class AppPrefs(context: Context) {
 
         private const val KEY_UA = "ua"
         private const val KEY_API_SOURCE = "api_source"
+        private const val KEY_HOME_RECOMMEND_SOURCE = "home_recommend_source"
         private const val KEY_IPV4_ONLY_ENABLED = "ipv4_only_enabled"
         private const val KEY_DEVICE_BUVID = "device_buvid"
         private const val KEY_DEVICE_UUID = "device_uuid"
@@ -1117,12 +1136,15 @@ class AppPrefs(context: Context) {
         private const val KEY_PLAYER_PREFERRED_QN_PGC = "player_preferred_qn_pgc"
         private const val KEY_PLAYER_PREFERRED_QN_PORTRAIT = "player_preferred_qn_portrait"
         private const val KEY_PLAYER_CODEC = "player_codec"
+        private const val KEY_PLAYER_SUPER_RESOLUTION = "player_super_resolution"
         private const val KEY_PLAYER_SEAMLESS_QUALITY_SWITCH_ENABLED = "player_seamless_quality_switch_enabled"
         private const val KEY_PLAYER_RENDER_VIEW = "player_render_view"
         private const val KEY_PLAYER_ENGINE_KIND = "player_engine_kind"
         private const val KEY_PLAYER_STYLE = "player_style"
         private const val KEY_PLAYER_AUDIO_ID = "player_audio_id"
         private const val KEY_PLAYER_CDN_PREFERENCE = "player_cdn_preference"
+        private const val KEY_VIDEO_CDN_NODE = "video_cdn_node"
+        private const val KEY_DISABLE_PCDN_MCDN = "disable_pcdn_mcdn"
         private const val KEY_LIVE_HIGH_BITRATE_ENABLED = "live_high_bitrate_enabled"
         private const val KEY_SUBTITLE_LANG = "subtitle_lang"
         private const val KEY_SUBTITLE_ENABLED_DEFAULT = "subtitle_enabled_default"
@@ -1208,6 +1230,10 @@ class AppPrefs(context: Context) {
 
         const val PLAYER_CDN_BILIVIDEO = "bilivideo"
         const val PLAYER_CDN_MCDN = "mcdn"
+        const val VIDEO_CDN_NODE_AUTO = "auto"
+
+        fun normalizeVideoCdnNode(value: String?): String =
+            blbl.cat3399.core.net.VideoCdnNode.fromPrefValue(value).prefValue
 
         const val DANMAKU_LANE_DENSITY_SPARSE = "sparse"
         const val DANMAKU_LANE_DENSITY_STANDARD = "standard"
@@ -1286,8 +1312,25 @@ class AppPrefs(context: Context) {
         const val PLAYER_AUDIO_BALANCE_MEDIUM = "medium"
         const val PLAYER_AUDIO_BALANCE_HIGH = "high"
 
+        const val PLAYER_SUPER_RESOLUTION_DISABLE = "disable"
+        const val PLAYER_SUPER_RESOLUTION_EFFICIENCY = "efficiency"
+        const val PLAYER_SUPER_RESOLUTION_QUALITY = "quality"
+
+        fun normalizePlayerSuperResolution(value: String?): String {
+            return when (value?.trim()?.lowercase()) {
+                PLAYER_SUPER_RESOLUTION_EFFICIENCY -> PLAYER_SUPER_RESOLUTION_EFFICIENCY
+                PLAYER_SUPER_RESOLUTION_QUALITY -> PLAYER_SUPER_RESOLUTION_QUALITY
+                else -> PLAYER_SUPER_RESOLUTION_DISABLE
+            }
+        }
+
         const val API_SOURCE_WEB = "web"
         const val API_SOURCE_APP = "app"
+
+        const val HOME_RCMD_FOLLOW_API = "follow_api"
+        const val HOME_RCMD_WEB = "web"
+        const val HOME_RCMD_APP = "app"
+        const val HOME_RCMD_DESKTOP = "desktop"
 
         const val PLAYER_PLAYBACK_MODE_NONE = "none"
         const val PLAYER_PLAYBACK_MODE_LOOP_ONE = "loop_one"
@@ -1438,6 +1481,15 @@ class AppPrefs(context: Context) {
             return when (value?.trim()?.lowercase()) {
                 API_SOURCE_APP -> API_SOURCE_APP
                 else -> API_SOURCE_WEB
+            }
+        }
+
+        fun normalizeHomeRecommendSource(value: String?): String {
+            return when (value?.trim()?.lowercase()) {
+                HOME_RCMD_WEB -> HOME_RCMD_WEB
+                HOME_RCMD_APP -> HOME_RCMD_APP
+                HOME_RCMD_DESKTOP -> HOME_RCMD_DESKTOP
+                else -> HOME_RCMD_FOLLOW_API
             }
         }
     }

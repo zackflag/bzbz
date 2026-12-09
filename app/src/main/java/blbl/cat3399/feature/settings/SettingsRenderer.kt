@@ -226,6 +226,12 @@ class SettingsRenderer(
                     SettingEntry(SettingId.ImageQuality, "图片质量", prefs.imageQuality, null),
                     SettingEntry(SettingId.ThemePreset, "主题", SettingsText.themePresetText(prefs.themePreset), null),
                     SettingEntry(SettingId.ApiSource, "接口类别", SettingsText.apiSourceText(prefs.apiSource), null),
+                    SettingEntry(
+                        SettingId.HomeRecommendSource,
+                        "首页推荐来源",
+                        SettingsText.homeRecommendSourceText(prefs.homeRecommendSource),
+                        "可独立切换首页推荐流接口（App 端未登录时自动降级为 Web 端）",
+                    ),
                     SettingEntry(SettingId.UserAgent, "User-Agent", prefs.userAgent.take(60), null),
                     SettingEntry(SettingId.Ipv4OnlyEnabled, "仅使用 IPv4", if (prefs.ipv4OnlyEnabled) "开" else "关", null),
                     SettingEntry(SettingId.GaiaVgate, "风控验证", gaiaVgateStatusText(), "播放被拦截后可在此手动完成人机验证"),
@@ -334,6 +340,24 @@ class SettingsRenderer(
                         if (prefs.playerSeamlessQualitySwitchEnabled) "开" else "关",
                         null,
                     ),
+                    SettingEntry(
+                        SettingId.VideoCdnNode,
+                        "视频 CDN 节点",
+                        SettingsText.videoCdnNodeText(prefs.videoCdnNode),
+                        "强制优先指定 CDN 镜像（自动保留原始线路兜底）",
+                    ),
+                    SettingEntry(
+                        SettingId.DisablePcdnMcdn,
+                        "过滤 PCDN / MCDN 节点",
+                        if (prefs.disablePcdnMcdn) "开" else "关",
+                        "优先使用普通 CDN，仅在全部失败时回退 PCDN",
+                    ),
+                    SettingEntry(
+                        SettingId.CdnSpeedTest,
+                        "CDN 测速",
+                        "点击测速",
+                        "测试各 CDN 节点延迟与速率，并一键设为默认节点",
+                    ),
                     SettingEntry(SettingId.PlayerSpeed, "默认播放速度", String.format(java.util.Locale.US, "%.2fx", prefs.playerSpeed), null),
                     SettingEntry(
                         SettingId.PlayerShortSeekStepSeconds,
@@ -403,6 +427,16 @@ class SettingsRenderer(
                     ),
                     SettingEntry(SettingId.SubtitleEnabledDefault, "默认开启字幕", if (prefs.subtitleEnabledDefault) "开" else "关", null),
                     SettingEntry(SettingId.PlayerPreferredCodec, "视频编码", prefs.playerPreferredCodec, null),
+                    SettingEntry(
+                        SettingId.PlayerSuperResolution,
+                        "超分辨率",
+                        SettingsText.superResolutionText(prefs.playerSuperResolution),
+                        if (prefs.playerEngineKind == blbl.cat3399.core.prefs.AppPrefs.PLAYER_ENGINE_IJK) {
+                            "当前为 IjkPlayer 内核（暂不支持），切回 ExoPlayer 后生效；HDR 与 4K 原画自动旁路"
+                        } else {
+                            "仅 ExoPlayer 内核生效，HDR 与 4K 原画自动旁路"
+                        },
+                    ),
                     SettingEntry(SettingId.PlayerOsdButtons, "控制栏按钮", SettingsText.playerOsdButtonsText(prefs.playerOsdButtons), null),
                     SettingEntry(SettingId.PlayerUpQuickCardEnabled, "UP关注卡片", if (prefs.playerUpQuickCardEnabled) "开" else "关", null),
                     SettingEntry(SettingId.PlayerDoubleBackToExit, "按两次退出键才退出播放器", if (prefs.playerDoubleBackToExit) "开" else "关", null),

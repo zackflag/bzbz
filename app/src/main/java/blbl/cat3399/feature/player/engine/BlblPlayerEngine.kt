@@ -3,9 +3,13 @@ package blbl.cat3399.feature.player.engine
 import android.view.Surface
 import androidx.media3.common.MediaItem
 import blbl.cat3399.feature.player.Playable
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionBypassReason
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionDecision
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionMode
 
 internal data class EngineCapabilities(
     val subtitlesSupported: Boolean,
+    val superResolutionSupported: Boolean = false,
 )
 
 internal sealed interface PlaybackSource {
@@ -40,6 +44,18 @@ internal interface BlblPlayerEngine {
 
     val playbackSpeed: Float
     fun setPlaybackSpeed(speed: Float)
+
+    fun setSuperResolution(
+        mode: SuperResolutionMode,
+        isHdrOrDolby: Boolean,
+        videoWidth: Int,
+        videoHeight: Int,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ): SuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.UNSUPPORTED_ENGINE)
+
+    fun currentSuperResolutionDecision(): SuperResolutionDecision =
+        SuperResolutionDecision.Bypass(SuperResolutionBypassReason.UNSUPPORTED_ENGINE)
 
     val isSeamlessQualitySource: Boolean
         get() = false

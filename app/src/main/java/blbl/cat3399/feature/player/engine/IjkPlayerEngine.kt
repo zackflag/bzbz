@@ -45,7 +45,7 @@ internal class IjkPlayerEngine(
     private val createdMpdFiles = LinkedHashSet<File>()
 
     override val kind: PlayerEngineKind = PlayerEngineKind.IjkPlayer
-    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = false)
+    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = false, superResolutionSupported = false)
 
     override val playbackState: Int
         get() = playbackStateInternal

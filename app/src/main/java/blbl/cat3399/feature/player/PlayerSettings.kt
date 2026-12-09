@@ -24,6 +24,9 @@ import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
 import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionBypassReason
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionDecision
+import blbl.cat3399.feature.player.engine.superres.SuperResolutionMode
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
@@ -36,6 +39,7 @@ internal object PlayerSettingKeys {
     const val CODEC = "codec"
     const val PLAYBACK_SPEED = "playback_speed"
     const val AUDIO_BALANCE = "audio_balance"
+    const val SUPER_RESOLUTION = "super_resolution"
     const val PLAYBACK_MODE = "playback_mode"
     const val SUBTITLE_MENU = "subtitle_menu"
     const val SUBTITLE_ENABLED = "subtitle_enabled"
@@ -335,6 +339,7 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
         PlayerSettingKeys.CODEC -> showCodecDialog()
         PlayerSettingKeys.PLAYBACK_SPEED -> showSpeedDialog()
         PlayerSettingKeys.AUDIO_BALANCE -> showAudioBalanceDialog()
+        PlayerSettingKeys.SUPER_RESOLUTION -> showSuperResolutionDialog()
         PlayerSettingKeys.PLAYBACK_MODE -> showPlaybackModeDialog()
         PlayerSettingKeys.SUBTITLE_MENU -> showSubtitleSettingsMenu()
         PlayerSettingKeys.SUBTITLE_ENABLED -> {
@@ -522,6 +527,7 @@ private fun PlayerActivity.buildRootSettingsItems(
         subtitleSupported.takeIf { it }?.let { settingItem(PlayerSettingKeys.SUBTITLE_MENU, "字幕设置", ">") },
         settingItem(PlayerSettingKeys.DANMAKU_MENU, "弹幕设置", ">"),
         settingItem(PlayerSettingKeys.AUDIO_BALANCE, "音量均衡", session.audioBalanceLevel.label),
+        settingItem(PlayerSettingKeys.SUPER_RESOLUTION, "超分辨率", superResolutionSubtitle()),
         settingItem(
             PlayerSettingKeys.PERSISTENT_BOTTOM_PROGRESS,
             "底部常驻进度条",
@@ -582,6 +588,101 @@ private fun PlayerActivity.playerEngineSubtitle(): String {
     return when (kind) {
         PlayerEngineKind.IjkPlayer -> "IjkPlayer"
         PlayerEngineKind.ExoPlayer -> "ExoPlayer"
+    }
+}
+
+private fun PlayerActivity.superResolutionSubtitle(): String {
+    val engine = player
+    if (engine != null && !engine.capabilities.superResolutionSupported) {
+        return "不支持（仅 ExoPlayer）"
+    }
+    if (session.superResolutionMode == SuperResolutionMode.DISABLE) {
+        return session.superResolutionMode.label
+    }
+    return when (val decision = engine?.currentSuperResolutionDecision()) {
+        is SuperResolutionDecision.Apply -> decision.mode.label
+        is SuperResolutionDecision.Bypass -> "${session.superResolutionMode.shortLabel}（${decision.reason.displayText}）"
+        null -> session.superResolutionMode.label
+    }
+}
+
+internal fun PlayerActivity.syncEngineSuperResolution(
+    engine: BlblPlayerEngine? = player,
+    reprepareIfPlaying: Boolean = false,
+): SuperResolutionDecision {
+    val activeEngine = engine ?: return SuperResolutionDecision.Bypass(SuperResolutionBypassReason.UNSUPPORTED_ENGINE)
+    val prevDecision = activeEngine.currentSuperResolutionDecision()
+    val videoWidth =
+        currentVideoContentWidth?.takeIf { it > 0 }
+            ?: debug.videoInputWidth?.takeIf { it > 0 }
+            ?: lastPickedDash?.videoTrackInfo?.width?.takeIf { it > 0 }
+            ?: 0
+    val videoHeight =
+        currentVideoContentHeight?.takeIf { it > 0 }
+            ?: debug.videoInputHeight?.takeIf { it > 0 }
+            ?: lastPickedDash?.videoTrackInfo?.height?.takeIf { it > 0 }
+            ?: 0
+    val viewportWidth =
+        binding.playerView.width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+    val viewportHeight =
+        binding.playerView.height.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels
+
+    val nextDecision =
+        activeEngine.setSuperResolution(
+            mode = session.superResolutionMode,
+            isHdrOrDolby = lastPickedDash?.isDolbyVision == true,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+        )
+
+    if (
+        reprepareIfPlaying &&
+        activeEngine is ExoPlayerEngine &&
+        nextDecision != prevDecision &&
+        (prevDecision is SuperResolutionDecision.Apply || nextDecision is SuperResolutionDecision.Apply)
+    ) {
+        val exo = activeEngine.exoPlayer
+        if (exo.playbackState != Player.STATE_IDLE) {
+            val savedPos = exo.currentPosition.coerceAtLeast(0L)
+            val pwr = exo.playWhenReady
+            exo.stop()
+            if (savedPos > 0L) exo.seekTo(savedPos)
+            exo.playWhenReady = pwr
+            exo.prepare()
+        }
+    }
+    return nextDecision
+}
+
+internal fun PlayerActivity.showSuperResolutionDialog() {
+    val engine = player
+    if (engine != null && !engine.capabilities.superResolutionSupported) {
+        AppToast.show(this, "当前 IjkPlayer 内核不支持超分辨率，请切换为 ExoPlayer 内核")
+        return
+    }
+    val options = SuperResolutionMode.entries
+    val checked = options.indexOf(session.superResolutionMode).coerceAtLeast(0)
+    showSettingsSingleChoiceDialog(
+        title = "超分辨率（仅 ExoPlayer）",
+        items = options.map { it.label },
+        checkedIndex = checked,
+    ) { which, _ ->
+        val picked = options.getOrNull(which) ?: SuperResolutionMode.DISABLE
+        applySessionSettingValue(
+            value = picked,
+            updateSession = { copy(superResolutionMode = it) },
+            syncToGlobal = { playerSuperResolution = it.prefValue },
+            afterApplied = { mode ->
+                val decision = syncEngineSuperResolution(reprepareIfPlaying = true)
+                if (decision is SuperResolutionDecision.Bypass && mode != SuperResolutionMode.DISABLE) {
+                    AppToast.show(this, "${mode.shortLabel}已启用（${decision.reason.displayText}）")
+                }
+            },
+        )
     }
 }
 

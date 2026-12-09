@@ -70,6 +70,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
     private var dpadGridController: DpadGridController? = null
     private var viewportFillMonitor: GridViewportFillMonitor? = null
     private var pendingFocusFirstCardAfterRefresh: Boolean = false
+    private var lastRecommendSourceSnapshot: String? = null
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         _binding = FragmentVideoGridBinding.inflate(inflater, container, false)
@@ -211,6 +212,25 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         AppLog.d("VideoGrid", "onResume source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
         (binding.recycler.layoutManager as? GridLayoutManager)?.spanCount = spanCountForWidth()
         viewportFillMonitor?.scheduleCheck()
+        if (source == SRC_RECOMMEND && initialLoadTriggered && this::adapter.isInitialized) {
+            val currentSource = BiliClient.prefs.homeRecommendSource
+            if (lastRecommendSourceSnapshot != null && currentSource != lastRecommendSourceSnapshot) {
+                val focusedInGrid =
+                    activity?.currentFocus?.let { focused ->
+                        focused != binding.recycler && FocusTreeUtils.isDescendantOf(focused, binding.recycler)
+                    } == true
+                if (focusedInGrid) {
+                    pendingFocusFirstCardAfterRefresh = true
+                    dpadGridController?.parkFocusForDataSetReset()
+                } else {
+                    lastFocusedAdapterPosition = null
+                }
+                binding.swipeRefresh.isRefreshing = true
+                resetAndLoad()
+                maybeConsumePendingFocusFirstCard()
+                return
+            }
+        }
         maybeTriggerInitialLoad()
         maybeConsumePendingFocusFirstCard()
     }
@@ -241,6 +261,9 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
 
     private fun resetAndLoad() {
         AppLog.d("VideoGrid", "resetAndLoad source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
+        if (source == SRC_RECOMMEND) {
+            lastRecommendSourceSnapshot = BiliClient.prefs.homeRecommendSource
+        }
         paging.reset()
         loadedStableKeys.clear()
         loadNextPage(isRefresh = true)

@@ -659,6 +659,7 @@ internal fun PlayerActivity.startPlayback(
                 trace?.log("player:setSource:done")
                 schedulePlayUrlAutoRefresh(playable, reason = "start_playback")
                 trace?.log("player:prepare")
+                syncEngineSuperResolution(engine, reprepareIfPlaying = false)
                 engine.prepare()
                 trace?.log("player:playWhenReady")
                 engine.playWhenReady = pendingPlayWhenReady ?: true

@@ -145,6 +145,7 @@ private fun PlayerActivity.buildDebugText(exo: ExoPlayer): String {
 
     sb.append("dropped=").append(debug.droppedFramesTotal)
     sb.append(" rebuffer=").append(debug.rebufferCount)
+    sb.append(" sr=").append(player?.currentSuperResolutionDecision()?.debugSummary() ?: "OFF")
 
     runCatching { binding.danmakuView.getDebugStats() }.getOrNull()?.let { dm ->
         sb.append('\n')
@@ -256,6 +257,7 @@ private fun PlayerActivity.buildDebugText(ijk: IjkPlayerEngine): String {
     }
     sb.append(" vCache=").append(snap.videoCachedDurationMs.coerceAtLeast(0L)).append("ms")
     sb.append(" aCache=").append(snap.audioCachedDurationMs.coerceAtLeast(0L)).append("ms")
+    sb.append(" sr=").append(ijk.currentSuperResolutionDecision().debugSummary())
     sb.append('\n')
 
     runCatching { binding.danmakuView.getDebugStats() }.getOrNull()?.let { dm ->

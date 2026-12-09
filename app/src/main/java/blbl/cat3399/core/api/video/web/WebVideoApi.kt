@@ -90,24 +90,18 @@ internal class WebVideoApi(
 
     override suspend fun recommend(request: VideoRecommendRequest): VideoRecommendPage {
         val keys = transport.ensureWbiKeys()
+        val params = buildRecommendParams(request)
         val url =
             transport.signedWbiUrl(
                 path = "/x/web-interface/wbi/index/top/feed/rcmd",
-                params =
-                    mapOf(
-                        "ps" to request.ps.toString(),
-                        "fresh_idx" to request.freshIdx.toString(),
-                        "fresh_idx_1h" to request.freshIdx.toString(),
-                        "fetch_row" to request.fetchRow.toString(),
-                        "feed_version" to "V8",
-                    ),
+                params = params,
                 keys = keys,
             )
         val json = transport.getJson(url)
         checkApiCode(json)
         val itemsJson = json.optJSONObject("data")?.optJSONArray("item") ?: JSONArray()
         val items = withContext(Dispatchers.Default) { mapper.parseVideoCards(itemsJson) }
-        AppLog.d(TAG, "recommend source=${source.prefValue} items=${items.size}")
+        AppLog.d(TAG, "recommend source=${source.prefValue} desktop=${request.webDesktopMode} items=${items.size}")
         return VideoRecommendPage(source = source, request = request, items = items)
     }
 
@@ -536,5 +530,32 @@ internal class WebVideoApi(
     companion object {
         private const val TAG = "WebVideoApi"
         private const val PLAYER_INFO_ORIGIN = "https://www.bilibili.com"
+
+        internal fun buildRecommendParams(request: VideoRecommendRequest): Map<String, String> {
+            return if (request.webDesktopMode) {
+                val effectivePs = request.ps.coerceAtLeast(30)
+                mapOf(
+                    "plat" to "1",
+                    "feed_version" to "V1",
+                    "ps" to effectivePs.toString(),
+                    "fresh_idx" to request.freshIdx.toString(),
+                    "fresh_idx_1h" to request.freshIdx.toString(),
+                    "fetch_row" to request.fetchRow.toString(),
+                    "fresh_type" to if (request.freshIdx <= 1) "0" else "4",
+                    "x_num" to "5",
+                    "y_num" to "4",
+                    "pc_wx_install" to "0",
+                    "pc_wx_gm_install" to "0",
+                )
+            } else {
+                mapOf(
+                    "ps" to request.ps.toString(),
+                    "fresh_idx" to request.freshIdx.toString(),
+                    "fresh_idx_1h" to request.freshIdx.toString(),
+                    "fetch_row" to request.fetchRow.toString(),
+                    "feed_version" to "V8",
+                )
+            }
+        }
     }
 }

@@ -17,6 +17,7 @@ import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.model.VideoTag
 import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.api.video.ArchiveRelatedRequest
+import blbl.cat3399.core.api.video.HomeRecommendSourceResolver
 import blbl.cat3399.core.api.video.UgcSeasonArchivesPage
 import blbl.cat3399.core.api.video.UgcSeasonArchivesRequest
 import blbl.cat3399.core.api.video.VideoApiGateway
@@ -1336,10 +1337,16 @@ object BiliApi {
         freshIdx: Int = 1,
         ps: Int = 20,
         fetchRow: Int = 1,
-    ): List<VideoCard> =
-        VideoApiGateway
-            .recommend(VideoRecommendRequest(freshIdx = freshIdx, ps = ps, fetchRow = fetchRow))
-            .items
+    ): List<VideoCard> {
+        val request =
+            HomeRecommendSourceResolver.resolveRequest(
+                prefValue = BiliClient.prefs.homeRecommendSource,
+                freshIdx = freshIdx,
+                ps = ps,
+                fetchRow = fetchRow,
+            )
+        return VideoApiGateway.recommend(request).items
+    }
 
     suspend fun popular(pn: Int = 1, ps: Int = 20): List<VideoCard> = popularPage(pn = pn, ps = ps).items
 
