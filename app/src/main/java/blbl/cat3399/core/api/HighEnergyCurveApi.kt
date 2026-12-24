@@ -28,10 +28,17 @@ object HighEnergyCurveApi {
                 val events = json.optJSONObject("events")?.optJSONArray("default") ?: return@withContext null
                 if (events.length() < 4) return@withContext null
                 val raw = ArrayList<Double>(events.length())
+                var validCount = 0
                 for (i in 0 until events.length()) {
                     val v = events.optDouble(i, Double.NaN)
-                    if (v.isFinite() && v >= 0.0) raw.add(v)
+                    if (v.isFinite() && v >= 0.0) {
+                        raw.add(v)
+                        validCount++
+                    } else {
+                        raw.add(0.0)
+                    }
                 }
+                if (validCount < 4) return@withContext null
                 normalizeCurvePoints(raw, maxSamples = MAX_RENDER_POINTS)
             } catch (e: CancellationException) {
                 throw e
@@ -46,20 +53,30 @@ object HighEnergyCurveApi {
         rawValues: List<Double>,
         maxSamples: Int = MAX_RENDER_POINTS,
     ): FloatArray? {
-        val valid = rawValues.filter { it.isFinite() && it >= 0.0 }
-        if (valid.size < 4) return null
+        var validCount = 0
+        val aligned =
+            DoubleArray(rawValues.size) { idx ->
+                val v = rawValues[idx]
+                if (v.isFinite() && v >= 0.0) {
+                    validCount++
+                    v
+                } else {
+                    0.0
+                }
+            }
+        if (validCount < 4) return null
 
-        val targetCount = maxSamples.coerceAtLeast(4).coerceAtMost(valid.size)
+        val targetCount = maxSamples.coerceAtLeast(4).coerceAtMost(aligned.size)
         val sampled = FloatArray(targetCount)
-        if (valid.size == targetCount) {
-            for (i in valid.indices) sampled[i] = valid[i].toFloat()
+        if (aligned.size == targetCount) {
+            for (i in aligned.indices) sampled[i] = aligned[i].toFloat()
         } else {
-            val bucketSize = valid.size.toDouble() / targetCount.toDouble()
+            val bucketSize = aligned.size.toDouble() / targetCount.toDouble()
             for (i in 0 until targetCount) {
-                val start = (i * bucketSize).toInt().coerceIn(0, valid.lastIndex)
-                val end = ceil((i + 1) * bucketSize).toInt().coerceIn(start + 1, valid.size)
+                val start = (i * bucketSize).toInt().coerceIn(0, aligned.lastIndex)
+                val end = ceil((i + 1) * bucketSize).toInt().coerceIn(start + 1, aligned.size)
                 var sum = 0.0
-                for (j in start until end) sum += valid[j]
+                for (j in start until end) sum += aligned[j]
                 sampled[i] = (sum / (end - start)).toFloat()
             }
         }

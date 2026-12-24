@@ -617,9 +617,11 @@ private fun PlayerActivity.superResolutionSubtitle(): String {
 internal fun PlayerActivity.syncEngineSuperResolution(
     engine: BlblPlayerEngine? = player,
     reprepareIfPlaying: Boolean = false,
+    reprepareIfNewlyAttaching: Boolean = false,
 ): SuperResolutionDecision {
     val activeEngine = engine ?: return SuperResolutionDecision.Bypass(SuperResolutionBypassReason.UNSUPPORTED_ENGINE)
     val prevDecision = activeEngine.currentSuperResolutionDecision()
+    val wasPipelineAttached = (activeEngine as? ExoPlayerEngine)?.isVideoEffectsPipelineAttached() == true
     val videoWidth =
         currentVideoContentWidth?.takeIf { it > 0 }
             ?: debug.videoInputWidth?.takeIf { it > 0 }
@@ -640,20 +642,22 @@ internal fun PlayerActivity.syncEngineSuperResolution(
     val nextDecision =
         activeEngine.setSuperResolution(
             mode = session.superResolutionMode,
-            isHdrOrDolby = lastPickedDash?.isDolbyVision == true,
+            isHdrOrDolby = currentPlayableIsHdrOrDolby || lastPickedDash?.isDolbyVision == true,
             videoWidth = videoWidth,
             videoHeight = videoHeight,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
         )
 
-    if (
-        reprepareIfPlaying &&
-        activeEngine is ExoPlayerEngine &&
-        nextDecision != prevDecision &&
-        (prevDecision is SuperResolutionDecision.Apply || nextDecision is SuperResolutionDecision.Apply)
-    ) {
-        val exo = activeEngine.exoPlayer
+    val exoEngine = activeEngine as? ExoPlayerEngine
+    val shouldReprepare =
+        exoEngine != null &&
+            (
+                (reprepareIfPlaying && nextDecision != prevDecision && (prevDecision is SuperResolutionDecision.Apply || nextDecision is SuperResolutionDecision.Apply)) ||
+                    (reprepareIfNewlyAttaching && !wasPipelineAttached && nextDecision is SuperResolutionDecision.Apply)
+            )
+    if (shouldReprepare && exoEngine != null) {
+        val exo = exoEngine.exoPlayer
         if (exo.playbackState != Player.STATE_IDLE) {
             val savedPos = exo.currentPosition.coerceAtLeast(0L)
             val pwr = exo.playWhenReady
@@ -694,12 +698,23 @@ internal fun PlayerActivity.showSuperResolutionDialog() {
     }
 }
 
+internal fun PlayerActivity.handleSuperResolutionFatalError() {
+    if (superResolutionFatalRestarted || isFinishing || isDestroyed) return
+    superResolutionFatalRestarted = true
+    AppToast.showLong(this, "当前设备 GPU 暂不支持超分辨率，已自动关闭")
+    restartPlayerActivityWithSession(session.copy(superResolutionMode = SuperResolutionMode.DISABLE))
+}
+
 private fun PlayerActivity.restartForEngineSwitch(picked: PlayerEngineKind) {
+    restartPlayerActivityWithSession(session.copy(engineKind = picked))
+}
+
+private fun PlayerActivity.restartPlayerActivityWithSession(nextSession: PlayerSessionSettings) {
     val engine = player ?: return
 
     val resumePosMs = engine.currentPosition.coerceAtLeast(0L)
     val resumePlayWhenReady = engine.playWhenReady
-    val sessionJson = session.copy(engineKind = picked).toEngineSwitchJsonString()
+    val sessionJson = nextSession.toEngineSwitchJsonString()
 
     val restart =
         Intent(this, PlayerActivity::class.java).apply {
@@ -774,7 +789,7 @@ private fun PlayerActivity.restoreSettingsPanelFocusByKey(key: String): Boolean 
     return true
 }
 
-private inline fun PlayerActivity.showSettingsSingleChoiceDialog(
+internal inline fun PlayerActivity.showSettingsSingleChoiceDialog(
     title: CharSequence,
     items: List<String>,
     checkedIndex: Int,
@@ -959,8 +974,9 @@ internal fun PlayerActivity.playbackModeSubtitle(): String {
 
 internal fun PlayerActivity.applyPlaybackMode(engine: BlblPlayerEngine) {
     engine.repeatMode =
-        when (resolvedPlaybackMode()) {
-            AppPrefs.PLAYER_PLAYBACK_MODE_LOOP_ONE -> Player.REPEAT_MODE_ONE
+        when {
+            sleepTimerEndOfVideo -> Player.REPEAT_MODE_OFF
+            resolvedPlaybackMode() == AppPrefs.PLAYER_PLAYBACK_MODE_LOOP_ONE -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
         }
     clearAutoNextState(reason = "mode_change", resetUserCancellation = true)

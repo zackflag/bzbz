@@ -13,7 +13,8 @@
         android:clipToPadding="false"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingHorizontal="12dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="4dp">
 
@@ -26,7 +27,8 @@
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="14dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
             android:text="全部"
             android:textColor="?attr/colorOnSurface"
             android:textSize="14sp" />
@@ -40,7 +42,8 @@
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="14dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
             android:text="未看"
             android:textColor="?attr/colorOnSurface"
             android:textSize="14sp" />
@@ -54,7 +57,8 @@
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="14dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
             android:text="未看完"
             android:textColor="?attr/colorOnSurface"
             android:textSize="14sp" />
@@ -72,7 +76,8 @@
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="14dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
             android:text="清除已看完"
             android:textColor="?attr/colorOnSurface"
             android:textSize="14sp" />

@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.upstream.ParsingLoadable
 import blbl.cat3399.core.api.video.VideoMediaRequestProfile
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.net.VideoCdnNode
 import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.feature.player.AudioBalanceLevel
 import blbl.cat3399.feature.player.CdnFailoverDataSourceFactory
@@ -83,6 +84,7 @@ internal class ExoPlayerEngine(
     private val onTransferHost: ((kind: DebugStreamKind, host: String) -> Unit)? = null,
     private val onBytesTransferred: ((kind: DebugStreamKind, bytesTransferred: Long) -> Unit)? = null,
     private val onLiveHlsDebugInfo: ((LiveHlsDebugInfo) -> Unit)? = null,
+    private val onSuperResolutionFatalError: (() -> Unit)? = null,
     audioBalanceLevel: AudioBalanceLevel = AudioBalanceLevel.Off,
 ) : BlblPlayerEngine {
     private val appContext: Context = context.applicationContext
@@ -136,10 +138,14 @@ internal class ExoPlayerEngine(
             am?.deviceConfigurationInfo?.reqGlEsVersion ?: SuperResolutionGuard.MIN_GLES_VERSION
         }.getOrDefault(SuperResolutionGuard.MIN_GLES_VERSION)
     private var superResolutionRuntimeDisabled: Boolean = false
+    private var superResolutionErrorRecoveryAttempted: Boolean = false
+    private var videoEffectsPipelineAttached: Boolean = false
     private var lastSuperResolutionDecision: SuperResolutionDecision =
         SuperResolutionDecision.Bypass(SuperResolutionBypassReason.DISABLED)
-    private var appliedEffectSignature: String? = null
+    private var appliedEffectSignature: String = "NONE"
     private var appliedEffectsActive: Boolean = false
+
+    fun isVideoEffectsPipelineAttached(): Boolean = videoEffectsPipelineAttached
 
     override val kind: PlayerEngineKind = PlayerEngineKind.ExoPlayer
     override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = true, superResolutionSupported = true)
@@ -239,17 +245,27 @@ internal class ExoPlayerEngine(
                         }
                     is SuperResolutionDecision.Bypass -> emptyList()
                 }
-            runCatching {
-                exoPlayer.setVideoEffects(effects)
-                appliedEffectSignature = nextSignature
-                appliedEffectsActive = effects.isNotEmpty()
-            }.onFailure { throwable ->
-                superResolutionRuntimeDisabled = true
-                lastSuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.RUNTIME_ERROR)
+            if (effects.isEmpty() && !videoEffectsPipelineAttached) {
                 appliedEffectSignature = "NONE"
                 appliedEffectsActive = false
-                AppLog.w("SuperRes", "setVideoEffects failed; bypassed for session", throwable)
-                runCatching { exoPlayer.setVideoEffects(emptyList()) }
+            } else {
+                runCatching {
+                    exoPlayer.setVideoEffects(effects)
+                    if (effects.isNotEmpty()) {
+                        videoEffectsPipelineAttached = true
+                    }
+                    appliedEffectSignature = nextSignature
+                    appliedEffectsActive = effects.isNotEmpty()
+                }.onFailure { throwable ->
+                    superResolutionRuntimeDisabled = true
+                    lastSuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.RUNTIME_ERROR)
+                    appliedEffectSignature = "NONE"
+                    appliedEffectsActive = false
+                    AppLog.w("SuperRes", "setVideoEffects failed; bypassed for session", throwable)
+                    if (videoEffectsPipelineAttached) {
+                        runCatching { exoPlayer.setVideoEffects(emptyList()) }
+                    }
+                }
             }
         }
         return lastSuperResolutionDecision
@@ -324,18 +340,25 @@ internal class ExoPlayerEngine(
             object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
                     if (
-                        !superResolutionRuntimeDisabled &&
-                        appliedEffectsActive &&
+                        !superResolutionErrorRecoveryAttempted &&
+                        (appliedEffectsActive || videoEffectsPipelineAttached) &&
                         (error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
                             error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED)
                     ) {
                         superResolutionRuntimeDisabled = true
+                        superResolutionErrorRecoveryAttempted = true
                         lastSuperResolutionDecision = SuperResolutionDecision.Bypass(SuperResolutionBypassReason.RUNTIME_ERROR)
                         appliedEffectSignature = "NONE"
                         appliedEffectsActive = false
+                        AppLog.w("SuperRes", "frame processor error (${error.errorCodeName}); disabling SR and recovering playback", error)
+                        if (error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED &&
+                            onSuperResolutionFatalError != null
+                        ) {
+                            onSuperResolutionFatalError.invoke()
+                            return
+                        }
                         val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
                         val pwr = exoPlayer.playWhenReady
-                        AppLog.w("SuperRes", "frame processor error (${error.errorCodeName}); disabling SR and retrying playback", error)
                         runCatching { exoPlayer.stop() }
                         runCatching { exoPlayer.setVideoEffects(emptyList()) }
                         if (resumePos > 0L) exoPlayer.seekTo(resumePos)
@@ -576,7 +599,7 @@ internal class ExoPlayerEngine(
                 .distinct()
         val uris = cleanedUrls.map { Uri.parse(it) }
 
-        if (!allowMultiConnection) {
+        if (!allowMultiConnection || kind == DebugStreamKind.AUDIO) {
             val upstream = OkHttpDataSource.Factory(client).setTransferListener(listener)
             if (uris.size <= 1) return upstream
             return CdnFailoverDataSourceFactory(upstreamFactory = upstream, state = CdnFailoverState(kind = kind, candidates = uris))
@@ -595,6 +618,12 @@ internal class ExoPlayerEngine(
             fallbackFactory = fallbackFactory,
             candidates = cleanedUrls,
             enabledProvider = { runCatching { BiliClient.prefs.playerMultiConnectionEnabled }.getOrDefault(false) },
+            preferredNodeProvider = {
+                VideoCdnNode.fromPrefValue(
+                    runCatching { BiliClient.prefs.videoCdnNode }.getOrDefault(VideoCdnNode.AUTO.prefValue),
+                )
+            },
+            disablePcdnProvider = { runCatching { BiliClient.prefs.disablePcdnMcdn }.getOrDefault(false) },
             transferListener = listener,
         )
     }

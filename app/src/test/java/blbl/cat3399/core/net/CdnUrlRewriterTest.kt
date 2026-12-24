@@ -104,4 +104,26 @@ class CdnUrlRewriterTest {
         assertNull(CdnSpeedTester.buildTargetUrlForNode(listOf(cosUrl), VideoCdnNode.AKAMAI))
         assertEquals(akamaiUrl, CdnSpeedTester.buildTargetUrlForNode(listOf(cosUrl, akamaiUrl), VideoCdnNode.AKAMAI))
     }
+
+    @Test
+    fun replaceHost_strips_non_default_port_and_detects_ipv6_pcdn_and_avoids_pcdn_template() {
+        val ipv6Url = "https://[240e:1234::1]:4483/v1/resource/video.m4s?gen=1"
+        assertTrue(CdnUrlRewriter.isPcdnOrMcdn(ipv6Url))
+
+        val replaced = CdnUrlRewriter.replaceHost(mcdnCnUrl, "upos-sz-mirrorali.bilivideo.com")
+        assertEquals("https://upos-sz-mirrorali.bilivideo.com/v1/resource/video.m4s?gen=1", replaced)
+
+        val queryEncoded = "https://upos-sz-mirrorcos.bilivideo.com:8443/upgcxcode/a.m4s?sig=a%2Bb%3D1&os=cosbv"
+        val replacedEncoded = CdnUrlRewriter.replaceHost(queryEncoded, "upos-sz-mirrorhw.bilivideo.com")
+        assertEquals("https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/a.m4s?sig=a%2Bb%3D1&os=cosbv", replacedEncoded)
+
+        // Even when disablePcdnMcdn=false and PCDN is first, pinned CDN rewrite should pick UPOS template.
+        val rewritten =
+            CdnUrlRewriter.rewriteCandidates(
+                rawCandidates = listOf(mcdnCnUrl, cosUrl),
+                preferredNode = VideoCdnNode.ALI,
+                disablePcdnMcdn = false,
+            )
+        assertTrue(rewritten.first().startsWith("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/"))
+    }
 }

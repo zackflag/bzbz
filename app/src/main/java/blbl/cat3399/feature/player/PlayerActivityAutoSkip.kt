@@ -65,7 +65,7 @@ internal fun PlayerActivity.updateProgressUi() {
     if (!uiScrubbing && (bottomBarVisible || seekOsdVisible)) {
         val chapterSuffix =
             findActiveChapterTitle(currentVideoChapters, uiPos)
-                ?.let { " · ${it.take(22)}" }
+                ?.let { " · ${it.take(14)}" }
                 .orEmpty()
         val sleepSuffix =
             formatSleepTimerBadge()
@@ -477,8 +477,12 @@ internal fun filterAutoSkipSegments(
     val selected = SponsorBlockCategories.normalizeSelectedAutoSkipCategories(selectedCategories).toSet()
     return segments.filter { segment ->
         if (segment.source == "pgc_clip") {
-            return@filter skipBangumiOpEdEnabled ||
-                (sponsorBlockEnabled && SponsorBlockCategories.normalizeAutoSkipCategory(segment.category) in selected)
+            val category = SponsorBlockCategories.normalizeAutoSkipCategory(segment.category)
+            val isOpEd =
+                category == SponsorBlockCategories.INTRO ||
+                    category == SponsorBlockCategories.OUTRO
+            return@filter (skipBangumiOpEdEnabled && isOpEd) ||
+                (sponsorBlockEnabled && category in selected)
         }
         if (!sponsorBlockEnabled) return@filter false
         !segment.isAutoSkippable() ||

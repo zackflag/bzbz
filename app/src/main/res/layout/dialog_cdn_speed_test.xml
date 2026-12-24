@@ -23,6 +23,9 @@
             android:clickable="true"
             android:focusable="true"
             android:nextFocusDown="@id/recycler"
+            android:nextFocusLeft="@id/btn_toggle_test"
+            android:nextFocusRight="@id/btn_toggle_test"
+            android:nextFocusUp="@id/btn_toggle_test"
             android:stateListAnimator="@animator/blbl_focus_scale">
 
             <TextView
@@ -31,7 +34,8 @@
                 android:layout_height="match_parent"
                 android:gravity="center"
                 android:minWidth="96dp"
-                android:paddingHorizontal="14dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
                 android:text="开始测速"
                 android:textColor="?attr/colorOnSurface"
                 android:textSize="15sp" />
@@ -57,5 +61,6 @@
         android:clipChildren="false"
         android:clipToPadding="false"
         android:overScrollMode="never"
-        android:paddingVertical="4dp" />
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp" />
 </LinearLayout>

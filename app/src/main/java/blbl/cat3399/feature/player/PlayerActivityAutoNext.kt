@@ -381,6 +381,10 @@ internal fun PlayerActivity.maybeStartAutoNextAfterEndedCountdown() {
 }
 
 internal fun PlayerActivity.maybeUpdateAutoNext(posMs: Long, durationMs: Long) {
+    if (sleepTimerEndOfVideo) {
+        clearAutoNextState(reason = "sleep_timer_end_of_video", resetUserCancellation = false)
+        return
+    }
     val engine = player ?: return
     if (engine.playbackState == Player.STATE_ENDED) {
         // After END we defer auto-next until all OSD/panels are fully closed.

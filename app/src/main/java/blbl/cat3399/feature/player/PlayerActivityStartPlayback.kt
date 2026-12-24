@@ -256,6 +256,8 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     lastAvailableAudioTracks = emptyList()
     currentVideoChapters = emptyList()
     currentHighEnergyCurve = null
+    currentPlayableIsHdrOrDolby = false
+    resetDisplayFrameRateIfModified()
     binding.seekProgress.clearChapters()
     binding.progressSeekOsd.clearChapters()
     binding.progressPersistentBottom.clearChapters()
@@ -653,6 +655,7 @@ internal fun PlayerActivity.startPlayback(
                 when (playable) {
                     is Playable.Dash -> {
                         lastPickedDash = playable
+                        currentPlayableIsHdrOrDolby = playable.qn == 125 || playable.qn == 126 || playable.isDolbyVision
                         debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
                         logPickedPlayable(source = "start", playable = playable)
                         engine.setSource(
@@ -670,6 +673,7 @@ internal fun PlayerActivity.startPlayback(
 
                     is Playable.VideoOnly -> {
                         lastPickedDash = null
+                        currentPlayableIsHdrOrDolby = playable.qn == 125 || playable.qn == 126 || playable.isDolbyVision
                         session = session.copy(actualAudioId = 0)
                         (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
                         debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
@@ -688,6 +692,7 @@ internal fun PlayerActivity.startPlayback(
 
                     is Playable.Progressive -> {
                         lastPickedDash = null
+                        currentPlayableIsHdrOrDolby = false
                         session = session.copy(actualAudioId = 0)
                         (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
                         debug.cdnHost = runCatching { Uri.parse(playable.url).host }.getOrNull()

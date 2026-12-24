@@ -160,4 +160,39 @@ class Phase1EnhancementsTest {
         assertEquals(AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS, AppPrefs.normalizePlayerAutoFrameRateMode("SEAMLESS"))
         assertEquals(AppPrefs.PLAYER_AUTO_FRAME_RATE_ALWAYS, AppPrefs.normalizePlayerAutoFrameRateMode("always"))
     }
+
+    @Test
+    fun pgc_non_oped_clip_not_skipped_by_oped_toggle_and_afr_prefers_exact_multiple_and_pbp_aligns() {
+        val pgcOp = SkipSegment(id = "pgc:intro", startMs = 0L, endMs = 90_000L, category = "intro", source = "pgc_clip", actionType = "skip")
+        val pgcEd = SkipSegment(id = "pgc:outro", startMs = 1200_000L, endMs = 1290_000L, category = "outro", source = "pgc_clip", actionType = "skip")
+        val pgcOther = SkipSegment(id = "pgc:preview", startMs = 1290_000L, endMs = 1320_000L, category = "preview", source = "pgc_clip", actionType = "skip")
+
+        val onlyOpEd =
+            filterAutoSkipSegments(
+                segments = listOf(pgcOp, pgcEd, pgcOther),
+                selectedCategories = listOf("sponsor"),
+                skipBangumiOpEdEnabled = true,
+                sponsorBlockEnabled = false,
+            )
+        assertEquals(listOf(pgcOp, pgcEd), onlyOpEd)
+
+        // Exact integer multiples (119.88Hz for 23.976fps, 59.94Hz for 29.97fps) should beat inexact 24.0Hz/30.0Hz.
+        val ntscModes =
+            listOf(
+                DisplayFrameRateMatcher.ModeCandidate(modeId = 10, width = 3840, height = 2160, refreshRate = 24.0f),
+                DisplayFrameRateMatcher.ModeCandidate(modeId = 11, width = 3840, height = 2160, refreshRate = 119.88f),
+                DisplayFrameRateMatcher.ModeCandidate(modeId = 12, width = 3840, height = 2160, refreshRate = 30.0f),
+                DisplayFrameRateMatcher.ModeCandidate(modeId = 13, width = 3840, height = 2160, refreshRate = 59.94f),
+            )
+        assertEquals(11, DisplayFrameRateMatcher.pickBestModeId(ntscModes, 3840, 2160, 23.976f))
+        assertEquals(13, DisplayFrameRateMatcher.pickBestModeId(ntscModes, 3840, 2160, 29.97f))
+        assertEquals(13, DisplayFrameRateMatcher.pickBestModeId(ntscModes, 3840, 2160, 29.97f, currentModeId = 13))
+
+        // HighEnergyCurveApi preserves index alignment when invalid/negative values appear in the first half.
+        val alignedRaw = listOf(Double.NaN, -1.0, Double.NaN, -5.0, 10.0, 10.0, 10.0, 100.0)
+        val aligned = HighEnergyCurveApi.normalizeCurvePoints(alignedRaw, maxSamples = 8)
+        assertNotNull(aligned)
+        assertEquals(8, aligned!!.size)
+        assertTrue(aligned[7] > aligned[0])
+    }
 }

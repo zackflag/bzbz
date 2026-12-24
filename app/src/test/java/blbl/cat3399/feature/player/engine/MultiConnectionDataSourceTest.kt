@@ -1,6 +1,7 @@
 package blbl.cat3399.feature.player.engine
 
 import androidx.media3.common.C
+import blbl.cat3399.core.net.VideoCdnNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -64,5 +65,35 @@ class MultiConnectionDataSourceTest {
         // Broken host is backed off and slow host is pruned, so fast host (index 2) is picked.
         val picked = MultiConnectionHostLedger.pickCandidateIndex(candidates = candidates, nowMs = t0 + 500L)
         assertEquals(2, picked)
+    }
+
+    @Test
+    fun planner_filters_pcdn_and_respects_pinned_cdn_and_validates_content_range() {
+        val aliUrl = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/1/a.m4s"
+        val cosUrl = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1/a.m4s"
+        val pcdnUrl = "https://xy123.mcdn.bilivideo.cn:4483/v1/resource/a.m4s"
+
+        val noPcdn =
+            MultiConnectionPlanner.filterCandidatesForMultiConnection(
+                candidates = listOf(aliUrl, pcdnUrl, cosUrl),
+                preferredNode = VideoCdnNode.AUTO,
+                disablePcdnMcdn = true,
+            )
+        assertEquals(listOf(aliUrl, cosUrl), noPcdn)
+
+        val pinnedAli =
+            MultiConnectionPlanner.filterCandidatesForMultiConnection(
+                candidates = listOf(aliUrl, cosUrl, pcdnUrl),
+                preferredNode = VideoCdnNode.ALI,
+                disablePcdnMcdn = true,
+            )
+        assertEquals(listOf(aliUrl), pinnedAli)
+
+        val range = MultiConnectionPlanner.parseContentRange("bytes 65536-131071/10485760")
+        assertEquals(65536L, range?.start)
+        assertEquals(131071L, range?.endInclusive)
+        assertEquals(10_485_760L, range?.totalLength)
+        assertNull(MultiConnectionPlanner.parseContentRange("bytes 100-50/1000"))
+        assertNull(MultiConnectionPlanner.parseContentRange("invalid"))
     }
 }

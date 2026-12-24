@@ -97,7 +97,7 @@ void main() {
 
         private val FRAGMENT_SHADER =
             """#version 300 es
-precision mediump float;
+precision highp float;
 
 uniform sampler2D uTexSampler;
 uniform vec2 uTexelSize;
@@ -126,10 +126,10 @@ void main() {
 
     vec3 rcpMRGB = 1.0 / max(mxRGB, vec3(1e-5));
     vec3 ampRGB = clamp(min(mnRGB, 2.0 - mxRGB) * rcpMRGB, 0.0, 1.0);
-    ampRGB = inversesqrt(max(ampRGB, vec3(1e-5)));
+    ampRGB = sqrt(ampRGB);
 
     float peak = -3.0 * uSharpness + 8.0;
-    vec3 wRGB = -1.0 / (ampRGB * peak);
+    vec3 wRGB = -ampRGB / peak;
     vec3 rcpWeightRGB = 1.0 / (1.0 + 4.0 * wRGB);
 
     vec3 window = (b + d) + (f + h);

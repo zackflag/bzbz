@@ -123,7 +123,7 @@ object CdnSpeedTester {
                 okHttpClient.newBuilder()
                     .connectTimeout(PER_NODE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                     .readTimeout(PER_NODE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .callTimeout(PER_NODE_TIMEOUT_MS + 1_500L, TimeUnit.MILLISECONDS)
+                    .callTimeout(PER_NODE_TIMEOUT_MS * 2L + 1_000L, TimeUnit.MILLISECONDS)
                     .build()
 
             for (index in nodes.indices) {
@@ -184,6 +184,8 @@ object CdnSpeedTester {
         runCatching {
             val popular = BiliApi.popularPage(pn = 1, ps = 5)
             popular.items.mapNotNull { it.bvid.trim().takeIf(String::isNotBlank) }.forEach(candidateBvids::add)
+        }.onFailure { t ->
+            if (t is CancellationException) throw t
         }
         candidateBvids.addAll(FALLBACK_PUBLIC_BVIDS)
 
@@ -300,12 +302,17 @@ object CdnSpeedTester {
                     val readStartNs = System.nanoTime()
                     val deadlineNs = readStartNs + PER_NODE_TIMEOUT_MS * 1_000_000L
                     body.byteStream().use { input ->
-                        while (totalBytes < RANGE_BYTES) {
+                        try {
+                            while (totalBytes < RANGE_BYTES) {
+                                currentCoroutineContext().ensureActive()
+                                if (System.nanoTime() >= deadlineNs) break
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalBytes += read
+                            }
+                        } catch (e: java.io.InterruptedIOException) {
                             currentCoroutineContext().ensureActive()
-                            if (System.nanoTime() >= deadlineNs) break
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            totalBytes += read
+                            if (totalBytes <= 0L) throw e
                         }
                     }
                     val totalElapsedNs = (System.nanoTime() - startedNs).coerceAtLeast(1_000_000L)
@@ -335,6 +342,7 @@ object CdnSpeedTester {
                     }
                 }
             } catch (t: Throwable) {
+                currentCoroutineContext().ensureActive()
                 if (t is CancellationException) throw t
                 CdnNodeSpeedResult(
                     node = node,

@@ -14,6 +14,7 @@ import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.paging.PagedGridStateMachine
 import blbl.cat3399.core.paging.appliedOrNull
 import blbl.cat3399.core.ui.AppToast
@@ -212,9 +213,9 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         AppLog.d("VideoGrid", "onResume source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
         (binding.recycler.layoutManager as? GridLayoutManager)?.spanCount = spanCountForWidth()
         viewportFillMonitor?.scheduleCheck()
-        if (source == SRC_RECOMMEND && initialLoadTriggered && this::adapter.isInitialized) {
-            val currentSource = BiliClient.prefs.homeRecommendSource
-            if (lastRecommendSourceSnapshot != null && currentSource != lastRecommendSourceSnapshot) {
+        if (source == SRC_RECOMMEND && this::adapter.isInitialized) {
+            val currentSnapshot = currentRecommendSourceSnapshot()
+            if (lastRecommendSourceSnapshot != null && currentSnapshot != lastRecommendSourceSnapshot) {
                 val focusedInGrid =
                     activity?.currentFocus?.let { focused ->
                         focused != binding.recycler && FocusTreeUtils.isDescendantOf(focused, binding.recycler)
@@ -225,6 +226,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
                 } else {
                     lastFocusedAdapterPosition = null
                 }
+                initialLoadTriggered = true
                 binding.swipeRefresh.isRefreshing = true
                 resetAndLoad()
                 maybeConsumePendingFocusFirstCard()
@@ -259,10 +261,20 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         initialLoadTriggered = true
     }
 
+    private fun currentRecommendSourceSnapshot(): String {
+        val prefs = BiliClient.prefs
+        val rcmd = prefs.homeRecommendSource
+        return if (rcmd == AppPrefs.HOME_RCMD_FOLLOW_API) {
+            "$rcmd:${prefs.apiSource}"
+        } else {
+            rcmd
+        }
+    }
+
     private fun resetAndLoad() {
         AppLog.d("VideoGrid", "resetAndLoad source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
         if (source == SRC_RECOMMEND) {
-            lastRecommendSourceSnapshot = BiliClient.prefs.homeRecommendSource
+            lastRecommendSourceSnapshot = currentRecommendSourceSnapshot()
         }
         paging.reset()
         loadedStableKeys.clear()

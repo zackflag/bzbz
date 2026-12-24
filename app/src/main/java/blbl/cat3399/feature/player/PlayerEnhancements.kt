@@ -153,10 +153,20 @@ internal object DisplayFrameRateMatcher {
         currentWidth: Int,
         currentHeight: Int,
         targetFps: Float,
+        currentModeId: Int? = null,
     ): Int? {
         if (!targetFps.isFinite() || targetFps < 15f || targetFps > 144f) return null
         val sameRes = modes.filter { it.width == currentWidth && it.height == currentHeight && it.refreshRate > 0f }
         if (sameRes.size <= 1) return null
+
+        if (currentModeId != null) {
+            val current = sameRes.firstOrNull { it.modeId == currentModeId }
+            if (current != null) {
+                val curMult = (current.refreshRate / targetFps).roundToInt().coerceAtLeast(1)
+                val curErr = abs(current.refreshRate - targetFps * curMult) / targetFps
+                if (curErr <= 0.0015f) return current.modeId
+            }
+        }
 
         var bestMode: ModeCandidate? = null
         var bestScore = Float.MAX_VALUE
@@ -165,8 +175,10 @@ internal object DisplayFrameRateMatcher {
             val mult = (hz / targetFps).roundToInt().coerceAtLeast(1)
             val err = abs(hz - targetFps * mult) / targetFps
             if (err > 0.03f) continue
-            // Prefer exact match (mult == 1) slightly over higher multiples when error is comparable.
-            val score = err + (mult - 1) * 0.005f
+            // Exactness dominates; on ties prefer smooth >=48Hz integer multiples (e.g. 59.94Hz/119.88Hz)
+            // over low-Hz modes so TV OSD and danmaku stay fluid without 3:2 pulldown judder.
+            val lowHzPenalty = if (hz < 48f) 0.0003f else 0f
+            val score = err + (mult - 1) * 0.00005f + lowHzPenalty
             if (score < bestScore) {
                 bestScore = score
                 bestMode = mode
@@ -205,6 +217,7 @@ internal fun PlayerActivity.applyDisplayFrameRateIfNeeded(targetFps: Float?) {
             currentWidth = current.physicalWidth,
             currentHeight = current.physicalHeight,
             targetFps = fps,
+            currentModeId = current.modeId,
         ) ?: return
     if (chosenId == current.modeId) return
     val attrs = window.attributes
@@ -266,14 +279,13 @@ internal fun PlayerActivity.showChaptersDialog() {
         chapters.map { ch ->
             "${formatHms(ch.startMs)}  ${ch.title}"
         }
-    AppPopup.singleChoice(
-        context = this,
+    showSettingsSingleChoiceDialog(
         title = "章节分段（共 ${chapters.size} 段）",
         items = labels,
         checkedIndex = activeIdx,
     ) { which, _ ->
-        val target = chapters.getOrNull(which) ?: return@singleChoice
-        val engine = player ?: return@singleChoice
+        val target = chapters.getOrNull(which) ?: return@showSettingsSingleChoiceDialog
+        val engine = player ?: return@showSettingsSingleChoiceDialog
         engine.seekTo(target.startMs)
         binding.danmakuView.notifySeek(target.startMs)
         showSeekHint("已跳转：${target.title}", hold = false)
@@ -337,12 +349,15 @@ internal fun PlayerActivity.applySleepTimerOption(option: PlayerSleepTimerOption
                 }
         }
     }
+    player?.let { applyPlaybackMode(it) }
     (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
 }
 
 internal fun PlayerActivity.handleSleepTimerOnPlaybackEnded(engine: BlblPlayerEngine): Boolean {
     if (!sleepTimerEndOfVideo) return false
     cancelSleepTimer()
+    applyPlaybackMode(engine)
+    clearAutoNextState(reason = "sleep_timer", resetUserCancellation = false)
     engine.pause()
     AppToast.showLong(this, "定时关闭：当前视频已播完，已停止播放")
     (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
@@ -351,7 +366,11 @@ internal fun PlayerActivity.handleSleepTimerOnPlaybackEnded(engine: BlblPlayerEn
 
 private fun PlayerActivity.triggerSleepTimerStop() {
     cancelSleepTimer()
-    player?.pause()
+    clearAutoNextState(reason = "sleep_timer", resetUserCancellation = false)
+    player?.let { engine ->
+        applyPlaybackMode(engine)
+        engine.pause()
+    }
     AppToast.showLong(this, "定时关闭时间已到，已暂停播放")
     (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
 }
@@ -367,8 +386,7 @@ internal fun PlayerActivity.showSleepTimerDialog() {
             }
             else -> 0
         }
-    AppPopup.singleChoice(
-        context = this,
+    showSettingsSingleChoiceDialog(
         title = "定时关闭播放",
         items = options.map { it.label },
         checkedIndex = checked.coerceAtLeast(0),

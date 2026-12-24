@@ -58,7 +58,7 @@ internal object SuperResolutionGuard {
             return SuperResolutionDecision.Bypass(SuperResolutionBypassReason.HDR_OR_DOLBY_VISION)
         }
         if (videoWidth > 0 && videoHeight > 0 && viewportWidth > 0 && viewportHeight > 0) {
-            if (videoWidth >= viewportWidth && videoHeight >= viewportHeight) {
+            if (videoWidth >= viewportWidth || videoHeight >= viewportHeight) {
                 return SuperResolutionDecision.Bypass(SuperResolutionBypassReason.ALREADY_NATIVE_RES)
             }
         }

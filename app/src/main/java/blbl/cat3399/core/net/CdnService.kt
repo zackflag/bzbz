@@ -64,7 +64,7 @@ object CdnUrlRewriter {
         val host = extractHost(url) ?: return false
         return PCDN_MCDN_HOST_PATTERNS.any { pattern ->
             host.endsWith(pattern) || host.contains(pattern)
-        } || IPV4_HOST_REGEX.matches(host)
+        } || IPV4_HOST_REGEX.matches(host) || host.contains(':')
     }
 
     fun replaceHost(url: String, targetHost: String): String? {
@@ -72,23 +72,25 @@ object CdnUrlRewriter {
         if (safeHost.isEmpty()) return null
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return null
-        return trimmed.toHttpUrlOrNull()
-            ?.newBuilder()
-            ?.host(safeHost)
-            ?.build()
-            ?.toString()
-            ?: runCatching {
-                val uri = URI(trimmed)
-                URI(
-                    uri.scheme,
-                    uri.userInfo,
-                    safeHost,
-                    uri.port,
-                    uri.rawPath,
-                    uri.rawQuery,
-                    uri.rawFragment,
-                ).toASCIIString()
+        val parsedHttpUrl = trimmed.toHttpUrlOrNull()
+        if (parsedHttpUrl != null) {
+            return runCatching {
+                parsedHttpUrl.newBuilder()
+                    .host(safeHost)
+                    .port(okhttp3.HttpUrl.defaultPort(parsedHttpUrl.scheme))
+                    .build()
+                    .toString()
             }.getOrNull()
+        }
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val userInfoPart = uri.rawUserInfo?.takeIf { it.isNotEmpty() }?.let { "$it@" }.orEmpty()
+            val pathPart = uri.rawPath.orEmpty()
+            val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+            val fragmentPart = uri.rawFragment?.let { "#$it" }.orEmpty()
+            "$scheme://$userInfoPart$safeHost$pathPart$queryPart$fragmentPart"
+        }.getOrNull()
     }
 
     fun rewriteCandidates(
@@ -99,6 +101,7 @@ object CdnUrlRewriter {
         val cleaned = rawCandidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleaned.isEmpty()) return emptyList()
 
+        val nonPcdnUrls = cleaned.filterNot(::isPcdnOrMcdn)
         val (normalUrls, pcdnUrls) =
             if (disablePcdnMcdn) {
                 cleaned.partition { !isPcdnOrMcdn(it) }
@@ -136,8 +139,8 @@ object CdnUrlRewriter {
 
                 else -> {
                     val targetHost = preferredNode.host ?: return baseOrder
-                    val nonAkamaiNormal =
-                        normalUrls.filterNot { url ->
+                    val nonAkamaiNonPcdn =
+                        nonPcdnUrls.filterNot { url ->
                             akamaiHost != null && extractHost(url).equals(akamaiHost, ignoreCase = true)
                         }
                     val nonAkamaiBase =
@@ -145,8 +148,8 @@ object CdnUrlRewriter {
                             akamaiHost != null && extractHost(url).equals(akamaiHost, ignoreCase = true)
                         }
                     val template =
-                        nonAkamaiNormal.firstOrNull { it.contains("/upgcxcode/") }
-                            ?: nonAkamaiNormal.firstOrNull()
+                        nonAkamaiNonPcdn.firstOrNull { it.contains("/upgcxcode/") }
+                            ?: nonAkamaiNonPcdn.firstOrNull()
                             ?: nonAkamaiBase.firstOrNull { it.contains("/upgcxcode/") }
                             ?: nonAkamaiBase.firstOrNull()
                             ?: baseOrder.first()

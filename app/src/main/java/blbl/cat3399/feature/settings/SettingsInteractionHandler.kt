@@ -18,6 +18,7 @@ import android.widget.TextView
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import blbl.cat3399.R
@@ -2799,6 +2800,7 @@ class SettingsInteractionHandler(
         var btnToggleRef: View? = null
         var tvToggleRef: TextView? = null
         var tvStatusRef: TextView? = null
+        var recyclerRef: RecyclerView? = null
         var adapterRef: CdnSpeedTestAdapter? = null
 
         fun updateRunningUi(isRunning: Boolean) {
@@ -2868,6 +2870,15 @@ class SettingsInteractionHandler(
             autoFocus = false,
             modalSizing = PopupModalSizing(widthRatio = 0.90f, maxWidthDp = 640f, maxHeightRatio = 0.90f),
             onModalAttached = {
+                recyclerRef?.let { rv ->
+                    val dm = activity.resources.displayMetrics
+                    val maxListHeightPx = (dm.heightPixels * 0.45f).toInt().coerceAtLeast((160f * dm.density).toInt())
+                    val desiredPx = (320f * dm.density).toInt()
+                    val cappedPx = minOf(desiredPx, maxListHeightPx)
+                    if (rv.layoutParams.height != cappedPx) {
+                        rv.layoutParams = rv.layoutParams.apply { height = cappedPx }
+                    }
+                }
                 btnToggleRef?.post { btnToggleRef?.requestFocus() }
             },
             onDismiss = {
@@ -2885,6 +2896,7 @@ class SettingsInteractionHandler(
             btnToggleRef = btnToggle
             tvToggleRef = tvToggle
             tvStatusRef = tvStatus
+            recyclerRef = recycler
 
             val adapter =
                 CdnSpeedTestAdapter(
@@ -2893,7 +2905,6 @@ class SettingsInteractionHandler(
                         prefs.videoCdnNode = selectedPref
                         adapterRef?.submit(adapterRef?.currentItems().orEmpty(), selectedPref)
                         AppToast.show(activity, "已设置视频 CDN 节点：${item.node.label}")
-                        renderer.refreshSection(SettingId.VideoCdnNode)
                     },
                 )
             adapterRef = adapter
@@ -2922,12 +2933,39 @@ class SettingsInteractionHandler(
         private var items: List<CdnNodeSpeedResult> = emptyList()
         private var selectedPrefValue: String = AppPrefs.VIDEO_CDN_NODE_AUTO
 
+        init {
+            setHasStableIds(true)
+        }
+
+        override fun getItemId(position: Int): Long = items[position].node.ordinal.toLong()
+
         fun currentItems(): List<CdnNodeSpeedResult> = items
 
         fun submit(newItems: List<CdnNodeSpeedResult>, selectedPref: String) {
+            val oldItems = items
+            val oldSelected = selectedPrefValue
+            val diff =
+                DiffUtil.calculateDiff(
+                    object : DiffUtil.Callback() {
+                        override fun getOldListSize(): Int = oldItems.size
+
+                        override fun getNewListSize(): Int = newItems.size
+
+                        override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                            oldItems[oldItemPosition].node == newItems[newItemPosition].node
+
+                        override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                            val oldItem = oldItems[oldItemPosition]
+                            val newItem = newItems[newItemPosition]
+                            val wasSelected = oldItem.node.prefValue == oldSelected
+                            val isSelected = newItem.node.prefValue == selectedPref
+                            return oldItem == newItem && wasSelected == isSelected
+                        }
+                    },
+                )
             items = newItems
             selectedPrefValue = selectedPref
-            notifyDataSetChanged()
+            diff.dispatchUpdatesTo(this)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Vh {

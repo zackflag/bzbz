@@ -301,6 +301,8 @@ class PlayerActivity : BaseActivity() {
     internal var playbackConstraints: PlaybackConstraints = PlaybackConstraints()
     internal var decodeFallbackAttemptCount: Int = 0
     internal var lastPickedDash: Playable.Dash? = null
+    internal var currentPlayableIsHdrOrDolby: Boolean = false
+    internal var superResolutionFatalRestarted: Boolean = false
     internal var autoResumeToken: Int = 0
     internal var autoResumeCancelledByUser: Boolean = false
     internal var autoSkipToken: Int = 0
@@ -880,6 +882,9 @@ class PlayerActivity : BaseActivity() {
                         onBytesTransferred = { _, bytes ->
                             recordBufferingTransferBytes(bytes)
                         },
+                        onSuperResolutionFatalError = {
+                            handleSuperResolutionFatalError()
+                        },
                     )
                 }
             }
@@ -1014,7 +1019,7 @@ class PlayerActivity : BaseActivity() {
                     debug.videoInputWidth = width
                     debug.videoInputHeight = height
                     binding.videoShotPreview.setContentAspectRatio(width, height)
-                    syncEngineSuperResolution(engine, reprepareIfPlaying = false)
+                    syncEngineSuperResolution(engine, reprepareIfPlaying = false, reprepareIfNewlyAttaching = true)
                     if (engine.kind != PlayerEngineKind.IjkPlayer) return
                     binding.ijkAspect.setAspectRatio(width.toFloat() / height.toFloat())
                 }
@@ -1053,7 +1058,7 @@ class PlayerActivity : BaseActivity() {
                 debug.videoInputHeight = format.height.takeIf { it > 0 }
                 debug.videoInputFps = format.frameRate.takeIf { it > 0f }
                 applyDisplayFrameRateIfNeeded(format.frameRate.takeIf { it > 0f })
-                syncEngineSuperResolution(engine, reprepareIfPlaying = false)
+                syncEngineSuperResolution(engine, reprepareIfPlaying = false, reprepareIfNewlyAttaching = true)
             }
 
             override fun onDroppedVideoFrames(eventTime: EventTime, droppedFrames: Int, elapsedMs: Long) {
@@ -3141,6 +3146,7 @@ class PlayerActivity : BaseActivity() {
                     when (playable) {
                         is Playable.Dash -> {
                             lastPickedDash = playable
+                            currentPlayableIsHdrOrDolby = playable.qn == 125 || playable.qn == 126 || playable.isDolbyVision
                             debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
                             logPickedPlayable(source = "reload", playable = playable)
                             engine.setSource(
@@ -3157,6 +3163,7 @@ class PlayerActivity : BaseActivity() {
                         }
                         is Playable.VideoOnly -> {
                             lastPickedDash = null
+                            currentPlayableIsHdrOrDolby = playable.qn == 125 || playable.qn == 126 || playable.isDolbyVision
                             session = session.copy(actualAudioId = 0)
                             (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
                             debug.cdnHost = runCatching { Uri.parse(playable.videoUrl).host }.getOrNull()
@@ -3174,6 +3181,7 @@ class PlayerActivity : BaseActivity() {
                         }
                         is Playable.Progressive -> {
                             lastPickedDash = null
+                            currentPlayableIsHdrOrDolby = false
                             session = session.copy(actualAudioId = 0)
                             (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
                             debug.cdnHost = runCatching { Uri.parse(playable.url).host }.getOrNull()

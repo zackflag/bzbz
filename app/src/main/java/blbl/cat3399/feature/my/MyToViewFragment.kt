@@ -21,6 +21,7 @@ import blbl.cat3399.core.ui.DpadGridController
 import blbl.cat3399.core.ui.FocusTreeUtils
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.postIfAlive
+import blbl.cat3399.core.ui.requestFocusAdapterPositionReliable
 import blbl.cat3399.core.ui.requestFocusFirstItemOrSelfAfterRefresh
 import blbl.cat3399.databinding.FragmentMyToviewBinding
 import blbl.cat3399.feature.following.openUpDetailFromVideoCard
@@ -86,11 +87,15 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                     onCardRemoved = { stableKey ->
                         allVisibleItems = allVisibleItems.filterNot { it.stableKey() == stableKey }
                         updateToolbarUi()
-                        _binding?.recycler?.removeVideoCardAndRestoreFocus(
+                        val recycler = _binding?.recycler
+                        recycler?.removeVideoCardAndRestoreFocus(
                             adapter = adapter,
                             stableKey = stableKey,
                             isAlive = { _binding != null && isResumed },
                         )
+                        if (adapter.itemCount <= 0) {
+                            _binding?.let { activeFilterButton().requestFocus() }
+                        }
                     },
                 )
             actionController = controller
@@ -197,12 +202,14 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                     }
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         if (adapter.itemCount > 0) {
-                            binding.recycler.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                                ?: binding.recycler.requestFocus()
-                            true
-                        } else {
-                            false
+                            binding.recycler.requestFocusAdapterPositionReliable(
+                                position = 0,
+                                smoothScroll = false,
+                                isAlive = { _binding != null && isResumed },
+                                onFocused = {},
+                            )
                         }
+                        true
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
                         if (v === binding.btnFilterAll) {
@@ -214,6 +221,7 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (v === binding.btnClearWatched) {
                             switchToNextMyTabFromContentEdge()
+                            true
                         } else {
                             false
                         }
@@ -242,6 +250,7 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
         activeFilter = filter
         updateToolbarUi()
         adapter.submit(activeFilter.apply(allVisibleItems))
+        _binding?.recycler?.scrollToPosition(0)
     }
 
     private fun updateToolbarUi() {
@@ -390,6 +399,19 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
             try {
                 val list = BiliApi.toViewList()
                 if (token != requestToken) return@launch
+                val focusedBefore = activity?.currentFocus
+                val recyclerBefore = _binding?.recycler
+                val wasFocusedInRecycler =
+                    focusedBefore != null &&
+                        recyclerBefore != null &&
+                        (focusedBefore === recyclerBefore || FocusTreeUtils.isDescendantOf(focusedBefore, recyclerBefore))
+                val focusedPosBefore =
+                    if (wasFocusedInRecycler && focusedBefore != null && recyclerBefore != null) {
+                        recyclerBefore.findContainingViewHolder(focusedBefore)?.bindingAdapterPosition
+                            ?.takeIf { it >= 0 }
+                    } else {
+                        null
+                    }
                 if (pendingFocusFirstItemAfterRefresh) {
                     dpadGridController?.parkFocusForDataSetReset()
                 }
@@ -397,15 +419,32 @@ class MyToViewFragment : Fragment(), MyTabSwitchFocusTarget, RefreshKeyHandler {
                 updateToolbarUi()
                 adapter.submit(activeFilter.apply(allVisibleItems))
                 _binding?.recycler?.postIfAlive(isAlive = { _binding != null }) {
+                    val isUiAlive = { _binding != null && isResumed }
                     if (pendingFocusFirstItemAfterRefresh) {
                         pendingFocusFirstItemAfterRefresh = false
-                        val recycler = binding.recycler
-                        val isUiAlive = { _binding != null && isResumed }
-                        recycler.requestFocusFirstItemOrSelfAfterRefresh(
-                            itemCount = adapter.itemCount,
-                            smoothScroll = false,
-                            isAlive = isUiAlive,
-                        )
+                        if (adapter.itemCount <= 0) {
+                            activeFilterButton().requestFocus()
+                        } else {
+                            binding.recycler.requestFocusFirstItemOrSelfAfterRefresh(
+                                itemCount = adapter.itemCount,
+                                smoothScroll = false,
+                                isAlive = isUiAlive,
+                            )
+                        }
+                        return@postIfAlive
+                    }
+                    if (wasFocusedInRecycler) {
+                        if (adapter.itemCount <= 0) {
+                            activeFilterButton().requestFocus()
+                        } else {
+                            val targetPos = (focusedPosBefore ?: 0).coerceIn(0, adapter.itemCount - 1)
+                            binding.recycler.requestFocusAdapterPositionReliable(
+                                position = targetPos,
+                                smoothScroll = false,
+                                isAlive = isUiAlive,
+                                onFocused = {},
+                            )
+                        }
                         return@postIfAlive
                     }
                     maybeConsumePendingFocusFirstItemFromTabSwitch()

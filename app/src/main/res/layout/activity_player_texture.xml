@@ -599,6 +599,7 @@
             android:layout_marginEnd="@dimen/player_time_margin_end"
             android:ellipsize="end"
             android:maxLines="1"
+            android:maxWidth="240dp"
             android:textColor="?attr/colorOnSurface"
             android:textSize="@dimen/player_time_text_size"
             app:layout_constraintBottom_toBottomOf="@id/controls_row"

@@ -7,6 +7,7 @@ import blbl.cat3399.core.tv.isTvDevice
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -1341,7 +1342,7 @@ class AppPrefs(context: Context) {
         const val PLAYER_AUTO_FRAME_RATE_ALWAYS = "always"
 
         fun normalizePlayerAutoFrameRateMode(value: String?): String {
-            return when (value?.trim()?.lowercase()) {
+            return when (value?.trim()?.lowercase(Locale.US)) {
                 PLAYER_AUTO_FRAME_RATE_SEAMLESS -> PLAYER_AUTO_FRAME_RATE_SEAMLESS
                 PLAYER_AUTO_FRAME_RATE_ALWAYS -> PLAYER_AUTO_FRAME_RATE_ALWAYS
                 else -> PLAYER_AUTO_FRAME_RATE_OFF
@@ -1349,7 +1350,7 @@ class AppPrefs(context: Context) {
         }
 
         fun normalizePlayerSuperResolution(value: String?): String {
-            return when (value?.trim()?.lowercase()) {
+            return when (value?.trim()?.lowercase(Locale.US)) {
                 PLAYER_SUPER_RESOLUTION_EFFICIENCY -> PLAYER_SUPER_RESOLUTION_EFFICIENCY
                 PLAYER_SUPER_RESOLUTION_QUALITY -> PLAYER_SUPER_RESOLUTION_QUALITY
                 else -> PLAYER_SUPER_RESOLUTION_DISABLE
@@ -1510,14 +1511,14 @@ class AppPrefs(context: Context) {
         }
 
         fun normalizeApiSource(value: String?): String {
-            return when (value?.trim()?.lowercase()) {
+            return when (value?.trim()?.lowercase(Locale.US)) {
                 API_SOURCE_APP -> API_SOURCE_APP
                 else -> API_SOURCE_WEB
             }
         }
 
         fun normalizeHomeRecommendSource(value: String?): String {
-            return when (value?.trim()?.lowercase()) {
+            return when (value?.trim()?.lowercase(Locale.US)) {
                 HOME_RCMD_WEB -> HOME_RCMD_WEB
                 HOME_RCMD_APP -> HOME_RCMD_APP
                 HOME_RCMD_DESKTOP -> HOME_RCMD_DESKTOP
