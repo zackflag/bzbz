@@ -194,6 +194,10 @@ private suspend fun PlayerActivity.loadChaptersAndHighEnergyAfterFirstFrame(
             val dur = player?.duration?.takeIf { it > 0L } ?: currentViewDurationMs ?: 0L
             applyVideoChapters(chapters = chapters, durationMs = dur)
         }
+        ensureDanmakuWebMaskLoaded(
+            maskUrl = playerInfo?.dmMaskUrl,
+            fps = playerInfo?.dmMaskFps ?: 15,
+        )
     }
 
     if (BiliClient.prefs.playerHighEnergyBarEnabled) {
@@ -257,6 +261,8 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     currentVideoChapters = emptyList()
     currentHighEnergyCurve = null
     currentPlayableIsHdrOrDolby = false
+    currentDmMaskUrl = null
+    binding.danmakuView.setWebMask(null)
     resetDisplayFrameRateIfModified()
     binding.seekProgress.clearChapters()
     binding.progressSeekOsd.clearChapters()

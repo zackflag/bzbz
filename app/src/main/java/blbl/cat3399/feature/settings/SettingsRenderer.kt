@@ -6,7 +6,9 @@ import android.view.View
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import blbl.cat3399.BuildConfig
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.ui.FocusTreeUtils
 import blbl.cat3399.core.ui.requestFocusAdapterPositionReliable
 import blbl.cat3399.databinding.ActivitySettingsBinding
@@ -237,12 +239,66 @@ class SettingsRenderer(
                     SettingEntry(SettingId.GaiaVgate, "风控验证", gaiaVgateStatusText(), "播放被拦截后可在此手动完成人机验证"),
                     SettingEntry(SettingId.ClearCache, "清理缓存", cacheSizeText(), null),
                     SettingEntry(SettingId.ConfigTransfer, "导入/导出配置", "打开", null),
+                    SettingEntry(
+                        SettingId.CloudConfigSync,
+                        "云端配置同步",
+                        if (prefs.cloudSyncMode == AppPrefs.CLOUD_SYNC_MODE_WEBDAV) "WebDAV" else "自建服务器",
+                        "支持自建更新服务器或 WebDAV 一键上传/拉取全部配置与过滤规则",
+                    ),
+                    SettingEntry(
+                        SettingId.BiliCastReceiverEnabled,
+                        "投屏接收器（哔哩必连 / DLNA）",
+                        BiliCastReceiver.statusSummary(),
+                        "开启后手机 B 站可在局域网搜索并投屏至 bzbz 播放",
+                    ),
+                    SettingEntry(
+                        SettingId.BiliCastDeviceName,
+                        "投屏设备名称",
+                        prefs.biliCastDeviceName,
+                        "手机端投屏列表中显示的电视名称",
+                    ),
                     SettingEntry(SettingId.ClearLogin, "清除登录", loginStatusText(), null),
                 )
 
             "页面设置" ->
                 listOf(
                     SettingEntry(SettingId.StartupPage, "启动页面", SettingsText.startupPageText(activity, prefs.startupPage), null),
+                    SettingEntry(
+                        SettingId.ContentFilterEnabled,
+                        "推荐/搜索内容过滤",
+                        if (prefs.contentFilterEnabled) "开" else "关",
+                        "按关键词、UP 主、时长与带货/竖屏规则本地屏蔽卡片",
+                    ),
+                    SettingEntry(
+                        SettingId.ContentFilterKeywords,
+                        "标题屏蔽词",
+                        prefs.contentFilterKeywords.ifBlank { "未设置" }.take(36),
+                        "逗号或换行分隔，支持 /正则/ 写法",
+                    ),
+                    SettingEntry(
+                        SettingId.ContentFilterBlockedUps,
+                        "屏蔽 UP 主名单",
+                        prefs.contentFilterBlockedUps.ifBlank { "未设置" }.take(36),
+                        "填写 UP 主昵称或 UID，逗号分隔",
+                    ),
+                    SettingEntry(
+                        SettingId.ContentFilterMinDuration,
+                        "最短视频时长过滤",
+                        if (prefs.contentFilterMinDurationSec <= 0) "不限制" else "${prefs.contentFilterMinDurationSec} 秒",
+                        "过滤掉短于该时长的视频卡片",
+                    ),
+                    SettingEntry(
+                        SettingId.ContentFilterBlockSponsored,
+                        "屏蔽带货/推广/充电专属",
+                        if (prefs.contentFilterBlockSponsored) "开" else "关",
+                        null,
+                    ),
+                    SettingEntry(
+                        SettingId.ContentFilterBlockVertical,
+                        "屏蔽竖屏/短视频",
+                        if (prefs.contentFilterBlockVertical) "开" else "关",
+                        null,
+                    ),
                     SettingEntry(SettingId.GridSpanCount, "每行卡片数量", SettingsText.gridSpanText(prefs.gridSpanCount), null),
                     SettingEntry(
                         SettingId.DynamicGridSpanCount,
@@ -416,6 +472,18 @@ class SettingsRenderer(
                         "按 B 站官方分段自动跳过番剧 OP/ED（可独立于空降助手开启）",
                     ),
                     SettingEntry(
+                        SettingId.PlayerBackgroundAudioEnabled,
+                        "默认后台听视频",
+                        if (prefs.playerBackgroundAudioEnabled) "开" else "关",
+                        "平板/手机切后台或熄屏时继续播放视频音频",
+                    ),
+                    SettingEntry(
+                        SettingId.PlayerAutoPipEnabled,
+                        "退出时自动画中画（PiP）",
+                        if (prefs.playerAutoPipEnabled) "开" else "关",
+                        "播放时按 Home 键自动进入悬浮小窗（仅支持 PiP 设备生效）",
+                    ),
+                    SettingEntry(
                         SettingId.PlayerAutoSkipSegmentCategories,
                         "自动跳过片段类型",
                         SettingsText.playerAutoSkipSegmentCategoriesText(prefs.playerAutoSkipSegmentCategories),
@@ -552,6 +620,18 @@ class SettingsRenderer(
                     SettingEntry(SettingId.DanmakuAllowBottom, "允许底部悬停弹幕", if (prefs.danmakuAllowBottom) "开" else "关", null),
                     SettingEntry(SettingId.DanmakuAllowColor, "允许彩色弹幕", if (prefs.danmakuAllowColor) "开" else "关", null),
                     SettingEntry(SettingId.DanmakuAllowSpecial, "允许特殊弹幕", if (prefs.danmakuAllowSpecial) "开" else "关", null),
+                    SettingEntry(
+                        SettingId.DanmakuMergeDuplicates,
+                        "合并重复弹幕",
+                        if (prefs.danmakuMergeDuplicates) "开" else "关",
+                        "短时间内相同弹幕合并显示为 ×N，减少刷屏遮挡",
+                    ),
+                    SettingEntry(
+                        SettingId.DanmakuSmartMaskEnabled,
+                        "智能防挡弹幕蒙版",
+                        if (prefs.danmakuSmartMaskEnabled) "开" else "关",
+                        "接入 B 站官方 WebMask 人像防挡，弹幕自动避开人物主体",
+                    ),
                 )
 
             "关于应用" ->

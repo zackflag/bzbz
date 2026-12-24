@@ -26,6 +26,7 @@ from apk_manifest import inspect_apk
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 ALLOWED_CHANNELS = {"all", "release", "debug"}
 MAX_UPLOAD_BYTES = int(os.environ.get("BZBZ_MAX_UPLOAD_BYTES", str(300 * 1024 * 1024)))
+MAX_CONFIG_SYNC_BYTES = 4 * 1024 * 1024
 SESSION_COOKIE_NAME = "bzbz_admin_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 
@@ -52,11 +53,17 @@ def sanitize_filename(name: str) -> str:
     return safe
 
 
+def sanitize_profile(name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")[:48]
+    return safe or "default"
+
+
 class UpdateRepository:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.apks_dir = data_dir / "apks"
         self.tmp_dir = data_dir / "tmp"
+        self.config_sync_dir = data_dir / "config_sync"
         self.metadata_path = data_dir / "metadata.json"
         self.secret_path = data_dir / ".session_secret"
         self.password_path = data_dir / "admin_password.txt"
@@ -65,10 +72,12 @@ class UpdateRepository:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.apks_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.config_sync_dir.mkdir(parents=True, exist_ok=True)
         self._clean_stale_tmp()
 
         self.session_secret = self._load_or_create_secret()
         self.admin_password = self._resolve_admin_password()
+        self.sync_token = os.environ.get("BZBZ_SYNC_TOKEN", "").strip() or self.admin_password
         self._versions = self._load_metadata()
 
     def _clean_stale_tmp(self) -> None:
@@ -262,6 +271,42 @@ class UpdateRepository:
             if changed:
                 self._save_metadata_locked()
 
+    def save_config_sync(self, profile: str, raw_bytes: bytes) -> dict[str, Any]:
+        if not raw_bytes or len(raw_bytes) > MAX_CONFIG_SYNC_BYTES:
+            raise ValueError("配置体积无效或超过 4 MiB 限制")
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+        except Exception as exc:
+            raise ValueError("配置内容不是有效的 JSON") from exc
+        if not isinstance(parsed, dict) or parsed.get("kind") != "blbl_config_backup":
+            raise ValueError("不是有效的 bzbz 配置文件")
+
+        safe_profile = sanitize_profile(profile)
+        target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
+        if target.parent != self.config_sync_dir.resolve():
+            raise ValueError("非法配置名称")
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_bytes(raw_bytes)
+            tmp.replace(target)
+        return {
+            "ok": True,
+            "profile": safe_profile,
+            "bytes": len(raw_bytes),
+            "updatedAtMs": now_ms,
+        }
+
+    def load_config_sync(self, profile: str) -> Optional[tuple[bytes, int]]:
+        safe_profile = sanitize_profile(profile)
+        target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
+        if target.parent != self.config_sync_dir.resolve() or not target.is_file():
+            return None
+        with self._lock:
+            data = target.read_bytes()
+            mtime_ms = int(target.stat().st_mtime * 1000)
+            return data, mtime_ms
+
     def sign_session(self, expires_at: int) -> str:
         payload = str(expires_at).encode("ascii")
         sig = hmac.new(self.session_secret, payload, hashlib.sha256).hexdigest()
@@ -349,6 +394,22 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
                 return True
         return False
 
+    def _is_sync_authenticated(self) -> bool:
+        if self._is_authenticated():
+            return True
+        sync_hdr = self.headers.get("X-Sync-Token", "").strip()
+        if sync_hdr and (
+            hmac.compare_digest(sync_hdr, self.repo.sync_token)
+            or hmac.compare_digest(sync_hdr, self.repo.admin_password)
+        ):
+            return True
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.startswith("Bearer "):
+            token = auth[len("Bearer ") :].strip()
+            if token and hmac.compare_digest(token, self.repo.sync_token):
+                return True
+        return False
+
     def _require_auth(self) -> bool:
         if self._is_authenticated():
             return True
@@ -407,6 +468,26 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"versions": versions})
             return
 
+        if path == "/api/v1/sync/config":
+            if not self._is_sync_authenticated():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "同步令牌无效或未提供"})
+                return
+            qs = parse_qs(parsed.query)
+            profile = (qs.get("profile") or ["default"])[0]
+            found = self.repo.load_config_sync(profile)
+            if found is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "云端暂无该槽位的配置备份"})
+                return
+            raw_bytes, updated_ms = found
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Updated-At-Ms", str(updated_ms))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
         if path.startswith("/downloads/"):
             self._handle_download_or_head(head_only=False)
             return
@@ -445,6 +526,33 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/v1/sync/config":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+        if not self._is_sync_authenticated():
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "同步令牌无效或未提供"})
+            return
+        content_length_raw = self.headers.get("Content-Length", "").strip()
+        if not content_length_raw.isdigit():
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "缺少 Content-Length"})
+            return
+        content_length = int(content_length_raw)
+        if content_length <= 0 or content_length > MAX_CONFIG_SYNC_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "配置大小超出 4 MiB 限制"})
+            return
+        qs = parse_qs(parsed.query)
+        profile = (qs.get("profile") or ["default"])[0]
+        raw_bytes = self.rfile.read(content_length)
+        try:
+            result = self.repo.save_config_sync(profile=profile, raw_bytes=raw_bytes)
+            self._send_json(HTTPStatus.OK, result)
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+        except Exception as e:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"保存配置失败: {e}"})
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)

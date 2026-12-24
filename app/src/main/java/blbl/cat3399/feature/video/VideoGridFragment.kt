@@ -72,6 +72,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
     private var viewportFillMonitor: GridViewportFillMonitor? = null
     private var pendingFocusFirstCardAfterRefresh: Boolean = false
     private var lastRecommendSourceSnapshot: String? = null
+    private var lastContentFilterSnapshot: String? = null
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         _binding = FragmentVideoGridBinding.inflate(inflater, container, false)
@@ -95,6 +96,18 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
                             stableKey = stableKey,
                             isAlive = { _binding != null && isResumed },
                         )
+                    },
+                    onCardRestored = { restoredCard, position ->
+                        val insertedAt = adapter.insertAt(position, restoredCard)
+                        if (insertedAt >= 0) {
+                            loadedStableKeys.add(restoredCard.stableKey())
+                            _binding?.recycler?.requestFocusAdapterPositionReliable(
+                                position = insertedAt,
+                                smoothScroll = false,
+                                isAlive = { _binding != null && isResumed },
+                                onFocused = {},
+                            )
+                        }
                     },
                 )
             actionController = controller
@@ -213,9 +226,14 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         AppLog.d("VideoGrid", "onResume source=$source rid=$rid t=${SystemClock.uptimeMillis()}")
         (binding.recycler.layoutManager as? GridLayoutManager)?.spanCount = spanCountForWidth()
         viewportFillMonitor?.scheduleCheck()
-        if (source == SRC_RECOMMEND && this::adapter.isInitialized) {
-            val currentSnapshot = currentRecommendSourceSnapshot()
-            if (lastRecommendSourceSnapshot != null && currentSnapshot != lastRecommendSourceSnapshot) {
+        if (this::adapter.isInitialized) {
+            val currentFilterSnap = VideoCardVisibilityFilter.currentContentRules().snapshotKey()
+            val filterChanged = lastContentFilterSnapshot != null && currentFilterSnap != lastContentFilterSnapshot
+            val rcmdChanged =
+                source == SRC_RECOMMEND &&
+                    lastRecommendSourceSnapshot != null &&
+                    currentRecommendSourceSnapshot() != lastRecommendSourceSnapshot
+            if (rcmdChanged || filterChanged) {
                 val focusedInGrid =
                     activity?.currentFocus?.let { focused ->
                         focused != binding.recycler && FocusTreeUtils.isDescendantOf(focused, binding.recycler)
@@ -276,6 +294,7 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         if (source == SRC_RECOMMEND) {
             lastRecommendSourceSnapshot = currentRecommendSourceSnapshot()
         }
+        lastContentFilterSnapshot = VideoCardVisibilityFilter.currentContentRules().snapshotKey()
         paging.reset()
         loadedStableKeys.clear()
         loadNextPage(isRefresh = true)
@@ -542,7 +561,12 @@ class VideoGridFragment : Fragment(), RefreshKeyHandler, TabSwitchFocusTarget {
         while (true) {
             attempts++
             val rawPage = fetchRawPage(source = source, rid = rid, searchKeyword = searchKeyword, key = currentKey, ps = ps)
-            val visibleItems = VideoCardVisibilityFilter.filterVisibleFresh(rawPage.items, loadedStableKeys)
+            val visibleItems =
+                VideoCardVisibilityFilter.filterVisibleFresh(
+                    cards = rawPage.items,
+                    loadedStableKeys = loadedStableKeys,
+                    applyContentRules = true,
+                )
             if (visibleItems.isNotEmpty() || !rawPage.hasMore || rawPage.nextKey == currentKey || rawPage.items.isEmpty() || attempts >= 5) {
                 return FetchedPage(
                     items = visibleItems,

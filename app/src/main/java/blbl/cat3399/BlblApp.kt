@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Build
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.log.CrashTracker
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.emote.ReplyEmotePanelRepository
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.WebCookieMaintainer
@@ -26,6 +27,10 @@ class BlblApp : Application() {
         )
         AppLog.i("BlblApp", "onCreate")
         BiliClient.init(this)
+        if (BiliClient.prefs.biliCastReceiverEnabled) {
+            runCatching { BiliCastReceiver.start(this, BiliClient.prefs.biliCastDeviceName) }
+                .onFailure { AppLog.w("BlblApp", "BiliCastReceiver start failed", it) }
+        }
         appScope.launch {
             runCatching { WebCookieMaintainer.ensureDailyMaintenance() }
                 .onFailure { AppLog.w("BlblApp", "daily maintenance failed", it) }

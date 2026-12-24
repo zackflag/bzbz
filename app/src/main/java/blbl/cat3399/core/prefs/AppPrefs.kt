@@ -445,6 +445,90 @@ class AppPrefs(context: Context) {
         get() = normalizePlayerAutoFrameRateMode(prefs.getString(KEY_PLAYER_AUTO_FRAME_RATE_MODE, PLAYER_AUTO_FRAME_RATE_OFF))
         set(value) = prefs.edit().putString(KEY_PLAYER_AUTO_FRAME_RATE_MODE, normalizePlayerAutoFrameRateMode(value)).apply()
 
+    var contentFilterEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CONTENT_FILTER_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_CONTENT_FILTER_ENABLED, value).apply()
+
+    var contentFilterKeywords: String
+        get() = prefs.getString(KEY_CONTENT_FILTER_KEYWORDS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CONTENT_FILTER_KEYWORDS, value.trim()).apply()
+
+    var contentFilterBlockedUps: String
+        get() = prefs.getString(KEY_CONTENT_FILTER_BLOCKED_UPS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CONTENT_FILTER_BLOCKED_UPS, value.trim()).apply()
+
+    var contentFilterMinDurationSec: Int
+        get() = prefs.getInt(KEY_CONTENT_FILTER_MIN_DURATION_SEC, 0).coerceIn(0, 3600)
+        set(value) = prefs.edit().putInt(KEY_CONTENT_FILTER_MIN_DURATION_SEC, value.coerceIn(0, 3600)).apply()
+
+    var contentFilterBlockVertical: Boolean
+        get() = prefs.getBoolean(KEY_CONTENT_FILTER_BLOCK_VERTICAL, false)
+        set(value) = prefs.edit().putBoolean(KEY_CONTENT_FILTER_BLOCK_VERTICAL, value).apply()
+
+    var contentFilterBlockSponsored: Boolean
+        get() = prefs.getBoolean(KEY_CONTENT_FILTER_BLOCK_SPONSORED, false)
+        set(value) = prefs.edit().putBoolean(KEY_CONTENT_FILTER_BLOCK_SPONSORED, value).apply()
+
+    var danmakuMergeDuplicates: Boolean
+        get() = prefs.getBoolean(KEY_DANMAKU_MERGE_DUPLICATES, false)
+        set(value) = prefs.edit().putBoolean(KEY_DANMAKU_MERGE_DUPLICATES, value).apply()
+
+    var danmakuSmartMaskEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DANMAKU_SMART_MASK_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_DANMAKU_SMART_MASK_ENABLED, value).apply()
+
+    var cloudSyncMode: String
+        get() = normalizeCloudSyncMode(prefs.getString(KEY_CLOUD_SYNC_MODE, CLOUD_SYNC_MODE_SELF_HOSTED))
+        set(value) = prefs.edit().putString(KEY_CLOUD_SYNC_MODE, normalizeCloudSyncMode(value)).apply()
+
+    var cloudSyncProfile: String
+        get() = normalizeCloudSyncProfile(prefs.getString(KEY_CLOUD_SYNC_PROFILE, "default"))
+        set(value) = prefs.edit().putString(KEY_CLOUD_SYNC_PROFILE, normalizeCloudSyncProfile(value)).apply()
+
+    var cloudSyncToken: String
+        get() = prefs.getString(KEY_CLOUD_SYNC_TOKEN, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_CLOUD_SYNC_TOKEN, value.trim()).apply()
+
+    var webDavUrl: String
+        get() = prefs.getString(KEY_WEBDAV_URL, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_WEBDAV_URL, value.trim()).apply()
+
+    var webDavUsername: String
+        get() = prefs.getString(KEY_WEBDAV_USERNAME, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_WEBDAV_USERNAME, value.trim()).apply()
+
+    var webDavPassword: String
+        get() = prefs.getString(KEY_WEBDAV_PASSWORD, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_WEBDAV_PASSWORD, value).apply()
+
+    var cloudSyncIncludeCredentials: Boolean
+        get() = prefs.getBoolean(KEY_CLOUD_SYNC_INCLUDE_CREDENTIALS, false)
+        set(value) = prefs.edit().putBoolean(KEY_CLOUD_SYNC_INCLUDE_CREDENTIALS, value).apply()
+
+    var cloudSyncLastTimeMs: Long
+        get() = prefs.getLong(KEY_CLOUD_SYNC_LAST_TIME_MS, 0L).coerceAtLeast(0L)
+        set(value) = prefs.edit().putLong(KEY_CLOUD_SYNC_LAST_TIME_MS, value.coerceAtLeast(0L)).apply()
+
+    var biliCastReceiverEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BILICAST_RECEIVER_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_BILICAST_RECEIVER_ENABLED, value).apply()
+
+    var biliCastDeviceName: String
+        get() = prefs.getString(KEY_BILICAST_DEVICE_NAME, "bzbz TV")?.trim()?.takeIf { it.isNotBlank() } ?: "bzbz TV"
+        set(value) = prefs.edit().putString(KEY_BILICAST_DEVICE_NAME, value.trim().ifBlank { "bzbz TV" }).apply()
+
+    var liveRoomMemoryJson: String
+        get() = prefs.getString(KEY_LIVE_ROOM_MEMORY_JSON, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_LIVE_ROOM_MEMORY_JSON, value).apply()
+
+    var playerAutoPipEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PLAYER_AUTO_PIP_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_PLAYER_AUTO_PIP_ENABLED, value).apply()
+
+    var playerBackgroundAudioEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PLAYER_BACKGROUND_AUDIO_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_PLAYER_BACKGROUND_AUDIO_ENABLED, value).apply()
+
     /**
      * When enabled, try to rewrite live m3u8 urls to remove Bilibili's transcoding suffix
      * (e.g. `_2500`, `_bluray`) in order to fetch the origin stream and get higher bitrate.
@@ -1166,6 +1250,27 @@ class AppPrefs(context: Context) {
         private const val KEY_PLAYER_HIGH_ENERGY_BAR_ENABLED = "player_high_energy_bar_enabled"
         private const val KEY_PLAYER_SKIP_BANGUMI_OP_ED_ENABLED = "player_skip_bangumi_op_ed_enabled"
         private const val KEY_PLAYER_AUTO_FRAME_RATE_MODE = "player_auto_frame_rate_mode"
+        private const val KEY_CONTENT_FILTER_ENABLED = "content_filter_enabled"
+        private const val KEY_CONTENT_FILTER_KEYWORDS = "content_filter_keywords"
+        private const val KEY_CONTENT_FILTER_BLOCKED_UPS = "content_filter_blocked_ups"
+        private const val KEY_CONTENT_FILTER_MIN_DURATION_SEC = "content_filter_min_duration_sec"
+        private const val KEY_CONTENT_FILTER_BLOCK_VERTICAL = "content_filter_block_vertical"
+        private const val KEY_CONTENT_FILTER_BLOCK_SPONSORED = "content_filter_block_sponsored"
+        private const val KEY_DANMAKU_MERGE_DUPLICATES = "danmaku_merge_duplicates"
+        private const val KEY_DANMAKU_SMART_MASK_ENABLED = "danmaku_smart_mask_enabled"
+        private const val KEY_CLOUD_SYNC_MODE = "cloud_sync_mode"
+        private const val KEY_CLOUD_SYNC_PROFILE = "cloud_sync_profile"
+        private const val KEY_CLOUD_SYNC_TOKEN = "cloud_sync_token"
+        private const val KEY_WEBDAV_URL = "webdav_url"
+        private const val KEY_WEBDAV_USERNAME = "webdav_username"
+        private const val KEY_WEBDAV_PASSWORD = "webdav_password"
+        private const val KEY_CLOUD_SYNC_INCLUDE_CREDENTIALS = "cloud_sync_include_credentials"
+        private const val KEY_CLOUD_SYNC_LAST_TIME_MS = "cloud_sync_last_time_ms"
+        private const val KEY_BILICAST_RECEIVER_ENABLED = "bilicast_receiver_enabled"
+        private const val KEY_BILICAST_DEVICE_NAME = "bilicast_device_name"
+        private const val KEY_LIVE_ROOM_MEMORY_JSON = "live_room_memory_json"
+        private const val KEY_PLAYER_AUTO_PIP_ENABLED = "player_auto_pip_enabled"
+        private const val KEY_PLAYER_BACKGROUND_AUDIO_ENABLED = "player_background_audio_enabled"
         private const val KEY_LIVE_HIGH_BITRATE_ENABLED = "live_high_bitrate_enabled"
         private const val KEY_SUBTITLE_LANG = "subtitle_lang"
         private const val KEY_SUBTITLE_ENABLED_DEFAULT = "subtitle_enabled_default"
@@ -1225,6 +1330,8 @@ class AppPrefs(context: Context) {
                 KEY_GAIA_VGATE_V_VOUCHER,
                 KEY_GAIA_VGATE_V_VOUCHER_SAVED_AT_MS,
                 KEY_SPONSOR_BLOCK_PRIVATE_USER_ID,
+                KEY_CLOUD_SYNC_TOKEN,
+                KEY_WEBDAV_PASSWORD,
             )
 
         private val CONFIG_EXCLUDED_KEYS: Set<String> =
@@ -1336,6 +1443,25 @@ class AppPrefs(context: Context) {
         const val PLAYER_SUPER_RESOLUTION_DISABLE = "disable"
         const val PLAYER_SUPER_RESOLUTION_EFFICIENCY = "efficiency"
         const val PLAYER_SUPER_RESOLUTION_QUALITY = "quality"
+
+        const val CLOUD_SYNC_MODE_SELF_HOSTED = "self_hosted"
+        const val CLOUD_SYNC_MODE_WEBDAV = "webdav"
+
+        fun normalizeCloudSyncMode(value: String?): String =
+            when (value?.trim()?.lowercase(Locale.US)) {
+                CLOUD_SYNC_MODE_WEBDAV -> CLOUD_SYNC_MODE_WEBDAV
+                else -> CLOUD_SYNC_MODE_SELF_HOSTED
+            }
+
+        fun normalizeCloudSyncProfile(value: String?): String {
+            val cleaned =
+                value.orEmpty()
+                    .trim()
+                    .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                    .trim('.', '_')
+                    .take(48)
+            return cleaned.ifBlank { "default" }
+        }
 
         const val PLAYER_AUTO_FRAME_RATE_OFF = "off"
         const val PLAYER_AUTO_FRAME_RATE_SEAMLESS = "seamless"

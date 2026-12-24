@@ -23,6 +23,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import blbl.cat3399.R
 import blbl.cat3399.BuildConfig
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.io.DocumentExporter
 import blbl.cat3399.core.io.DocumentPickerContract
 import blbl.cat3399.core.log.AppLog
@@ -34,6 +35,7 @@ import blbl.cat3399.core.net.CdnSpeedTester
 import blbl.cat3399.core.net.VideoCdnNode
 import blbl.cat3399.core.prefs.AppConfigBackup
 import blbl.cat3399.core.prefs.AppPrefs
+import blbl.cat3399.core.prefs.ConfigCloudSync
 import blbl.cat3399.core.prefs.CustomPageConfig
 import blbl.cat3399.core.prefs.CustomPageTabConfig
 import blbl.cat3399.core.prefs.PlayerCustomShortcut
@@ -711,6 +713,122 @@ class SettingsInteractionHandler(
             SettingId.GaiaVgate -> showGaiaVgateDialog(state.currentSectionIndex, entry.id)
             SettingId.ClearCache -> showClearCacheDialog(state.currentSectionIndex, entry.id)
             SettingId.ConfigTransfer -> showConfigTransferDialog()
+            SettingId.CloudConfigSync -> showCloudConfigSyncDialog(entry.id)
+            SettingId.BiliCastReceiverEnabled -> {
+                val next = !prefs.biliCastReceiverEnabled
+                prefs.biliCastReceiverEnabled = next
+                if (next) {
+                    BiliCastReceiver.start(activity.applicationContext, prefs.biliCastDeviceName)
+                    AppToast.show(activity, "投屏接收器已启动：${BiliCastReceiver.statusSummary()}")
+                } else {
+                    BiliCastReceiver.stop()
+                    AppToast.show(activity, "已关闭投屏接收器")
+                }
+                renderer.refreshSection(entry.id)
+            }
+            SettingId.BiliCastDeviceName -> {
+                AppPopup.input(
+                    context = activity,
+                    title = "投屏设备名称",
+                    initial = prefs.biliCastDeviceName,
+                    hint = "例如：客厅 bzbz TV",
+                    positiveText = "保存",
+                    negativeText = "取消",
+                    onPositive = { text ->
+                        val cleaned = text.trim().ifBlank { "bzbz TV" }
+                        prefs.biliCastDeviceName = cleaned
+                        BiliCastReceiver.updateDeviceName(cleaned)
+                        renderer.refreshSection(entry.id)
+                    },
+                )
+            }
+            SettingId.ContentFilterEnabled -> {
+                prefs.contentFilterEnabled = !prefs.contentFilterEnabled
+                renderer.refreshSection(entry.id)
+            }
+            SettingId.ContentFilterKeywords -> {
+                AppPopup.input(
+                    context = activity,
+                    title = "标题屏蔽词（逗号分隔，支持 /正则/）",
+                    initial = prefs.contentFilterKeywords,
+                    hint = "例如：带货,抽奖,/广告|营销/",
+                    minLines = 2,
+                    positiveText = "保存",
+                    negativeText = "取消",
+                    neutralText = "清空",
+                    onNeutral = {
+                        prefs.contentFilterKeywords = ""
+                        renderer.refreshSection(entry.id)
+                    },
+                    onPositive = { text ->
+                        prefs.contentFilterKeywords = text.trim()
+                        if (text.isNotBlank() && !prefs.contentFilterEnabled) {
+                            prefs.contentFilterEnabled = true
+                        }
+                        renderer.refreshSection(entry.id)
+                    },
+                )
+            }
+            SettingId.ContentFilterBlockedUps -> {
+                AppPopup.input(
+                    context = activity,
+                    title = "屏蔽 UP 主名单（昵称或 UID，逗号分隔）",
+                    initial = prefs.contentFilterBlockedUps,
+                    hint = "例如：某UP主,12345678",
+                    minLines = 2,
+                    positiveText = "保存",
+                    negativeText = "取消",
+                    neutralText = "清空",
+                    onNeutral = {
+                        prefs.contentFilterBlockedUps = ""
+                        renderer.refreshSection(entry.id)
+                    },
+                    onPositive = { text ->
+                        prefs.contentFilterBlockedUps = text.trim()
+                        if (text.isNotBlank() && !prefs.contentFilterEnabled) {
+                            prefs.contentFilterEnabled = true
+                        }
+                        renderer.refreshSection(entry.id)
+                    },
+                )
+            }
+            SettingId.ContentFilterMinDuration -> {
+                val options =
+                    listOf(
+                        0 to "不限制",
+                        30 to "30 秒",
+                        60 to "1 分钟（60 秒）",
+                        180 to "3 分钟（180 秒）",
+                        300 to "5 分钟（300 秒）",
+                    )
+                val checked = options.indexOfFirst { it.first == prefs.contentFilterMinDurationSec }.coerceAtLeast(0)
+                showChoiceDialog(
+                    title = "最短视频时长过滤",
+                    items = options.map { it.second },
+                    checkedIndex = checked,
+                ) { selected ->
+                    val sec = options.firstOrNull { it.second == selected }?.first ?: 0
+                    prefs.contentFilterMinDurationSec = sec
+                    if (sec > 0 && !prefs.contentFilterEnabled) {
+                        prefs.contentFilterEnabled = true
+                    }
+                    renderer.refreshSection(entry.id)
+                }
+            }
+            SettingId.ContentFilterBlockSponsored -> {
+                prefs.contentFilterBlockSponsored = !prefs.contentFilterBlockSponsored
+                if (prefs.contentFilterBlockSponsored && !prefs.contentFilterEnabled) {
+                    prefs.contentFilterEnabled = true
+                }
+                renderer.refreshSection(entry.id)
+            }
+            SettingId.ContentFilterBlockVertical -> {
+                prefs.contentFilterBlockVertical = !prefs.contentFilterBlockVertical
+                if (prefs.contentFilterBlockVertical && !prefs.contentFilterEnabled) {
+                    prefs.contentFilterEnabled = true
+                }
+                renderer.refreshSection(entry.id)
+            }
             SettingId.ClearLogin -> showClearLoginDialog(state.currentSectionIndex, entry.id)
             SettingId.ExportLogs -> {
                 val prepared = prepareLogsExport()
@@ -1118,6 +1236,26 @@ class SettingsInteractionHandler(
 
             SettingId.DanmakuAllowSpecial -> {
                 prefs.danmakuAllowSpecial = !prefs.danmakuAllowSpecial
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.DanmakuMergeDuplicates -> {
+                prefs.danmakuMergeDuplicates = !prefs.danmakuMergeDuplicates
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.DanmakuSmartMaskEnabled -> {
+                prefs.danmakuSmartMaskEnabled = !prefs.danmakuSmartMaskEnabled
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.PlayerBackgroundAudioEnabled -> {
+                prefs.playerBackgroundAudioEnabled = !prefs.playerBackgroundAudioEnabled
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.PlayerAutoPipEnabled -> {
+                prefs.playerAutoPipEnabled = !prefs.playerAutoPipEnabled
                 renderer.refreshSection(entry.id)
             }
 
@@ -3009,6 +3147,159 @@ class SettingsInteractionHandler(
                         }
                         CdnSpeedTestStatus.FAILED -> item.error ?: "失败"
                     }
+            }
+        }
+    }
+
+    private fun showCloudConfigSyncDialog(focusId: SettingId) {
+        val prefs = BiliClient.prefs
+        val isWebDav = prefs.cloudSyncMode == AppPrefs.CLOUD_SYNC_MODE_WEBDAV
+        val modeLabel = if (isWebDav) "WebDAV" else "自建服务器 (${prefs.updateServerBaseUrl})"
+        val items =
+            listOf(
+                "立即上传配置到云端",
+                "立即从云端拉取并应用配置",
+                "同步方式：$modeLabel",
+                "配置槽位名称：${prefs.cloudSyncProfile}",
+                if (isWebDav) {
+                    "WebDAV 地址：${prefs.webDavUrl.ifBlank { "未配置" }}"
+                } else {
+                    "自建同步令牌/密码：${if (prefs.cloudSyncToken.isBlank()) "未配置" else "已配置"}"
+                },
+                if (isWebDav) {
+                    "WebDAV 账号密码：${if (prefs.webDavUsername.isBlank()) "未配置" else prefs.webDavUsername}"
+                } else {
+                    "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}"
+                },
+            ).let { base ->
+                if (isWebDav) {
+                    base + "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}"
+                } else {
+                    base
+                }
+            }
+
+        AppPopup.singleChoice(
+            context = activity,
+            title = "云端配置同步",
+            items = items,
+            checkedIndex = 0,
+            onDismiss = { renderer.refreshSection(focusId) },
+        ) { which, _ ->
+            when {
+                which == 0 -> executeCloudSyncUpload(focusId)
+                which == 1 -> executeCloudSyncDownload(focusId)
+                which == 2 -> {
+                    prefs.cloudSyncMode =
+                        if (isWebDav) AppPrefs.CLOUD_SYNC_MODE_SELF_HOSTED else AppPrefs.CLOUD_SYNC_MODE_WEBDAV
+                    showCloudConfigSyncDialog(focusId)
+                }
+                which == 3 -> {
+                    AppPopup.input(
+                        context = activity,
+                        title = "配置槽位名称（多设备可用同一槽位）",
+                        initial = prefs.cloudSyncProfile,
+                        hint = "例如：default / living_room",
+                        positiveText = "保存",
+                        negativeText = "取消",
+                        onPositive = { text ->
+                            prefs.cloudSyncProfile = text
+                            showCloudConfigSyncDialog(focusId)
+                        },
+                    )
+                }
+                which == 4 && !isWebDav -> {
+                    AppPopup.input(
+                        context = activity,
+                        title = "自建同步令牌/密码（与管理后台密码一致）",
+                        initial = prefs.cloudSyncToken,
+                        hint = "填写服务器管理密码或 BZBZ_SYNC_TOKEN",
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                        positiveText = "保存",
+                        negativeText = "取消",
+                        onPositive = { text ->
+                            prefs.cloudSyncToken = text.trim()
+                            showCloudConfigSyncDialog(focusId)
+                        },
+                    )
+                }
+                which == 4 && isWebDav -> {
+                    AppPopup.input(
+                        context = activity,
+                        title = "WebDAV 目录或文件地址",
+                        initial = prefs.webDavUrl,
+                        hint = "例如：https://dav.example.com/bzbz/",
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+                        positiveText = "保存",
+                        negativeText = "取消",
+                        onPositive = { text ->
+                            prefs.webDavUrl = text.trim()
+                            showCloudConfigSyncDialog(focusId)
+                        },
+                    )
+                }
+                which == 5 && isWebDav -> {
+                    AppPopup.input(
+                        context = activity,
+                        title = "WebDAV 账号（格式：用户名:密码）",
+                        initial =
+                            if (prefs.webDavUsername.isNotBlank()) {
+                                "${prefs.webDavUsername}:${prefs.webDavPassword}"
+                            } else {
+                                ""
+                            },
+                        hint = "username:password",
+                        positiveText = "保存",
+                        negativeText = "取消",
+                        onPositive = { text ->
+                            val idx = text.indexOf(':')
+                            if (idx > 0) {
+                                prefs.webDavUsername = text.substring(0, idx).trim()
+                                prefs.webDavPassword = text.substring(idx + 1)
+                            } else {
+                                prefs.webDavUsername = text.trim()
+                                prefs.webDavPassword = ""
+                            }
+                            showCloudConfigSyncDialog(focusId)
+                        },
+                    )
+                }
+                else -> {
+                    prefs.cloudSyncIncludeCredentials = !prefs.cloudSyncIncludeCredentials
+                    showCloudConfigSyncDialog(focusId)
+                }
+            }
+        }
+    }
+
+    private fun executeCloudSyncUpload(focusId: SettingId) {
+        AppToast.show(activity, "正在上传配置到云端…")
+        activity.lifecycleScope.launch {
+            try {
+                val res = ConfigCloudSync.uploadCurrentConfig()
+                AppToast.showLong(activity, "已上传至 ${res.endpointLabel}（${SettingsText.formatBytes(res.bytes.toLong())}）")
+                renderer.refreshSection(focusId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.w("Settings", "cloud sync upload failed", t)
+                AppToast.showLong(activity, t.message ?: "上传配置失败")
+            }
+        }
+    }
+
+    private fun executeCloudSyncDownload(focusId: SettingId) {
+        AppToast.show(activity, "正在从云端拉取配置…")
+        activity.lifecycleScope.launch {
+            try {
+                val res = ConfigCloudSync.downloadAndApplyConfig()
+                AppToast.showLong(activity, "已从 ${res.endpointLabel} 同步配置并生效")
+                renderer.refreshSection(focusId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.w("Settings", "cloud sync download failed", t)
+                AppToast.showLong(activity, t.message ?: "拉取配置失败")
             }
         }
     }

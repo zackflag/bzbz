@@ -160,6 +160,8 @@ data class VideoPlayerInfo(
     val needLoginSubtitle: Boolean,
     val resume: VideoPlayResume?,
     val chapters: List<VideoChapter> = emptyList(),
+    val dmMaskUrl: String? = null,
+    val dmMaskFps: Int = 15,
 )
 
 data class VideoOnlineStatusRequest(

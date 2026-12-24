@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import blbl.cat3399.R
+import blbl.cat3399.core.api.AiSummaryApi
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.api.BiliApiException
 import blbl.cat3399.core.api.video.VideoDetail
@@ -241,7 +242,7 @@ class VideoDetailActivity : BaseActivity() {
                 onCoinClick = { onCoinButtonClicked() },
                 onFavClick = { onFavButtonClicked() },
                 onCommentsClick = { openCommentsPopup() },
-                onSecondaryClick = { /* video detail has no secondary action yet */ },
+                onSecondaryClick = { openAiSummaryDialog() },
                 onUpCardFocused = { smoothScrollHeaderToTop() },
                 onPartsOrderClick = {
                     partsOrderReversed = !partsOrderReversed
@@ -329,7 +330,7 @@ class VideoDetailActivity : BaseActivity() {
             tabName = tabName,
             tags = tags,
             primaryButtonText = "播放",
-            secondaryButtonText = null,
+            secondaryButtonText = if (bvid.isNotBlank()) "AI 总结" else null,
             showActions = true,
             actionLiked = actionLiked,
             actionCoinCount = actionCoinCount,
@@ -347,6 +348,48 @@ class VideoDetailActivity : BaseActivity() {
         )
 
         binding.recycler.post { headerAdapter.requestFocusPlay() }
+    }
+
+    private fun openAiSummaryDialog() {
+        val safeBvid = bvid.trim()
+        val safeCid = cid?.takeIf { it > 0L }
+        if (safeBvid.isBlank() || safeCid == null) {
+            AppToast.show(this, "当前视频信息尚未加载完成，请稍后重试")
+            return
+        }
+        AppToast.show(this, "正在获取 AI 视频总结…")
+        lifecycleScope.launch {
+            try {
+                val summary = AiSummaryApi.fetch(bvid = safeBvid, cid = safeCid, upMid = ownerMid)
+                if (isFinishing || isDestroyed) return@launch
+                if (!summary.hasContent) {
+                    AppToast.show(this@VideoDetailActivity, AiSummaryApi.emptyReasonText(summary))
+                    return@launch
+                }
+                val rows = AiSummaryApi.buildDisplayRows(summary)
+                AppPopup.singleChoice(
+                    context = this@VideoDetailActivity,
+                    title = "AI 视频总结（点击时间点直接播放）",
+                    items = rows.map { it.label },
+                    checkedIndex = 0,
+                ) { which, _ ->
+                    val tsMs = rows.getOrNull(which)?.timestampMs ?: return@singleChoice
+                    startActivity(
+                        Intent(this@VideoDetailActivity, PlayerActivity::class.java)
+                            .putExtra(PlayerActivity.EXTRA_BVID, safeBvid)
+                            .putExtra(PlayerActivity.EXTRA_CID, safeCid)
+                            .apply { aid?.takeIf { it > 0L }?.let { putExtra(PlayerActivity.EXTRA_AID, it) } }
+                            .putExtra(PlayerActivity.EXTRA_START_POSITION_MS, tsMs),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed) {
+                    AppToast.show(this@VideoDetailActivity, "获取 AI 总结失败：${t.message ?: "请稍后重试"}")
+                }
+            }
+        }
     }
 
     private fun smoothScrollHeaderToTop() {
@@ -720,7 +763,7 @@ class VideoDetailActivity : BaseActivity() {
             tabName = tabName,
             tags = tags,
             primaryButtonText = "播放",
-            secondaryButtonText = null,
+            secondaryButtonText = if (bvid.isNotBlank()) "AI 总结" else null,
             showActions = true,
             actionLiked = actionLiked,
             actionCoinCount = actionCoinCount,

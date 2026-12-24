@@ -159,6 +159,7 @@ internal data class PlayerSessionSettings(
     val debugEnabled: Boolean,
     val engineKind: PlayerEngineKind,
     val superResolutionMode: SuperResolutionMode = SuperResolutionMode.DISABLE,
+    val backgroundAudioEnabled: Boolean = false,
 )
 
 internal fun PlayerSessionSettings.toEngineSwitchJsonString(): String {
@@ -189,9 +190,12 @@ internal fun PlayerSessionSettings.toEngineSwitchJsonString(): String {
             put("danmakuArea", danmaku.area.toDouble())
             put("danmakuLaneDensity", danmaku.laneDensity.prefValue)
             put("danmakuShowHighLikeIcon", danmaku.showHighLikeIcon)
+            put("danmakuMergeDuplicates", danmaku.mergeDuplicates)
+            put("danmakuSmartMaskEnabled", danmaku.smartMaskEnabled)
             put("debugEnabled", debugEnabled)
             put("engineKind", engineKind.prefValue)
             put("superResolutionMode", superResolutionMode.prefValue)
+            put("backgroundAudioEnabled", backgroundAudioEnabled)
         }
     return obj.toString()
 }
@@ -253,9 +257,12 @@ internal fun PlayerSessionSettings.restoreFromEngineSwitchJsonString(raw: String
     val danArea = AppPrefs.normalizeLegacyDanmakuAreaCompat(optFloat("danmakuArea", danmaku.area))
     val danLaneDensity = DanmakuLaneDensity.fromPrefValue(obj.optString("danmakuLaneDensity", danmaku.laneDensity.prefValue))
     val danShowHighLikeIcon = obj.optBoolean("danmakuShowHighLikeIcon", danmaku.showHighLikeIcon)
+    val danMergeDuplicates = obj.optBoolean("danmakuMergeDuplicates", danmaku.mergeDuplicates)
+    val danSmartMaskEnabled = obj.optBoolean("danmakuSmartMaskEnabled", danmaku.smartMaskEnabled)
     val dbg = obj.optBoolean("debugEnabled", debugEnabled)
     val restoredEngineKind = PlayerEngineKind.fromPrefValue(obj.optString("engineKind", engineKind.prefValue))
     val restoredSrMode = SuperResolutionMode.fromPrefValue(obj.optString("superResolutionMode", superResolutionMode.prefValue))
+    val restoredBackgroundAudio = obj.optBoolean("backgroundAudioEnabled", backgroundAudioEnabled)
 
     return copy(
         playbackSpeed = speed,
@@ -284,9 +291,12 @@ internal fun PlayerSessionSettings.restoreFromEngineSwitchJsonString(raw: String
                 area = danArea,
                 laneDensity = danLaneDensity,
                 showHighLikeIcon = danShowHighLikeIcon,
+                mergeDuplicates = danMergeDuplicates,
+                smartMaskEnabled = danSmartMaskEnabled,
             ),
         debugEnabled = dbg,
         engineKind = restoredEngineKind,
         superResolutionMode = restoredSrMode,
+        backgroundAudioEnabled = restoredBackgroundAudio,
     )
 }

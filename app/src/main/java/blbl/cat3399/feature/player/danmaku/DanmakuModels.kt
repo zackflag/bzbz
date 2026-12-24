@@ -69,6 +69,8 @@ data class DanmakuSessionSettings(
     val allowBottom: Boolean = true,
     val allowColor: Boolean = true,
     val allowSpecial: Boolean = true,
+    val mergeDuplicates: Boolean = false,
+    val smartMaskEnabled: Boolean = false,
 ) {
     fun toConfig(): DanmakuConfig =
         DanmakuConfig(

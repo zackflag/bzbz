@@ -31,6 +31,7 @@ enum class VideoCardQuickActionId {
     OPEN_DETAIL,
     OPEN_UP,
     DISMISS,
+    UNDO_DISMISS,
 }
 
 data class VideoCardQuickAction(
@@ -64,6 +65,13 @@ data class VideoCardQuickAction(
             VideoCardQuickAction(
                 id = VideoCardQuickActionId.DISMISS,
                 iconResId = R.drawable.ic_video_card_delete,
+                contentDescription = label,
+            )
+
+        fun undoDismiss(label: CharSequence): VideoCardQuickAction =
+            VideoCardQuickAction(
+                id = VideoCardQuickActionId.UNDO_DISMISS,
+                iconResId = R.drawable.ic_back,
                 contentDescription = label,
             )
     }

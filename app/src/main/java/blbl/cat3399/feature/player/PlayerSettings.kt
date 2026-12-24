@@ -67,6 +67,11 @@ internal object PlayerSettingKeys {
     const val DANMAKU_ALLOW_BOTTOM = "danmaku_allow_bottom"
     const val DANMAKU_ALLOW_COLOR = "danmaku_allow_color"
     const val DANMAKU_ALLOW_SPECIAL = "danmaku_allow_special"
+    const val DANMAKU_MERGE_DUPLICATES = "danmaku_merge_duplicates"
+    const val DANMAKU_SMART_MASK = "danmaku_smart_mask"
+    const val AI_SUMMARY = "ai_summary"
+    const val BACKGROUND_AUDIO = "background_audio"
+    const val ENTER_PIP = "enter_pip"
     const val DEBUG_INFO = "debug_info"
     const val PERSISTENT_BOTTOM_PROGRESS = "persistent_bottom_progress"
     const val PERSISTENT_CLOCK = "persistent_clock"
@@ -344,6 +349,21 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
         PlayerSettingKeys.SUPER_RESOLUTION -> showSuperResolutionDialog()
         PlayerSettingKeys.CHAPTERS -> showChaptersDialog()
         PlayerSettingKeys.SLEEP_TIMER -> showSleepTimerDialog()
+        PlayerSettingKeys.AI_SUMMARY -> showAiSummaryDialog()
+        PlayerSettingKeys.BACKGROUND_AUDIO ->
+            toggleSessionSettingFlag(
+                current = session.backgroundAudioEnabled,
+                updateSession = { copy(backgroundAudioEnabled = it) },
+                syncToGlobal = { playerBackgroundAudioEnabled = it },
+                afterApplied = { enabled ->
+                    AppToast.show(this, if (enabled) "已开启后台听视频（切出前台将继续播放音频）" else "已关闭后台听视频")
+                },
+            )
+        PlayerSettingKeys.ENTER_PIP -> {
+            if (enterPipModeIfSupported()) {
+                hideSettingsPanel()
+            }
+        }
         PlayerSettingKeys.PLAYBACK_MODE -> showPlaybackModeDialog()
         PlayerSettingKeys.SUBTITLE_MENU -> showSubtitleSettingsMenu()
         PlayerSettingKeys.SUBTITLE_ENABLED -> {
@@ -418,6 +438,24 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
                 current = session.danmaku.allowSpecial,
                 updateDanmaku = { copy(allowSpecial = it) },
                 syncToGlobal = { danmakuAllowSpecial = it },
+            )
+        PlayerSettingKeys.DANMAKU_MERGE_DUPLICATES ->
+            toggleDanmakuReloadSettingFlag(
+                current = session.danmaku.mergeDuplicates,
+                updateDanmaku = { copy(mergeDuplicates = it) },
+                syncToGlobal = { danmakuMergeDuplicates = it },
+            )
+        PlayerSettingKeys.DANMAKU_SMART_MASK ->
+            applyDanmakuSettingValue(
+                value = !session.danmaku.smartMaskEnabled,
+                updateDanmaku = { copy(smartMaskEnabled = it) },
+                syncToGlobal = { danmakuSmartMaskEnabled = it },
+                afterApplied = { enabled ->
+                    binding.danmakuView.setSmartMaskEnabled(enabled)
+                    if (enabled) {
+                        ensureDanmakuWebMaskLoaded(currentDmMaskUrl, currentDmMaskFps)
+                    }
+                },
             )
         PlayerSettingKeys.DEBUG_INFO ->
             toggleSessionSettingFlag(
@@ -536,6 +574,13 @@ private fun PlayerActivity.buildRootSettingsItems(
             settingItem(PlayerSettingKeys.CHAPTERS, "章节分段", "${it.size} 段")
         },
         settingItem(PlayerSettingKeys.SLEEP_TIMER, "定时关闭", sleepTimerSubtitle()),
+        currentBvid.takeIf { it.isNotBlank() }?.let {
+            settingItem(PlayerSettingKeys.AI_SUMMARY, "AI 视频总结", "查看")
+        },
+        settingItem(PlayerSettingKeys.BACKGROUND_AUDIO, "后台听视频", session.backgroundAudioEnabled.switchText()),
+        isPipSupportedOnDevice().takeIf { it }?.let {
+            settingItem(PlayerSettingKeys.ENTER_PIP, "画中画（PiP）", "进入")
+        },
         settingItem(
             PlayerSettingKeys.PERSISTENT_BOTTOM_PROGRESS,
             "底部常驻进度条",
@@ -588,6 +633,8 @@ private fun PlayerActivity.buildDanmakuSettingsItems(): List<PlayerSettingsAdapt
         settingItem(PlayerSettingKeys.DANMAKU_ALLOW_BOTTOM, "允许底部悬停弹幕", session.danmaku.allowBottom.switchText()),
         settingItem(PlayerSettingKeys.DANMAKU_ALLOW_COLOR, "允许彩色弹幕", session.danmaku.allowColor.switchText()),
         settingItem(PlayerSettingKeys.DANMAKU_ALLOW_SPECIAL, "允许特殊弹幕", session.danmaku.allowSpecial.switchText()),
+        settingItem(PlayerSettingKeys.DANMAKU_MERGE_DUPLICATES, "合并重复弹幕", session.danmaku.mergeDuplicates.switchText()),
+        settingItem(PlayerSettingKeys.DANMAKU_SMART_MASK, "智能防挡弹幕蒙版", session.danmaku.smartMaskEnabled.switchText()),
     )
 }
 

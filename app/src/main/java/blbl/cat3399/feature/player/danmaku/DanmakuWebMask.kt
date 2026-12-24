@@ -1,0 +1,595 @@
+package blbl.cat3399.feature.player.danmaku
+
+import android.graphics.Path
+import blbl.cat3399.core.log.AppLog
+import blbl.cat3399.core.net.BiliClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.LinkedHashMap
+import java.util.zip.GZIPInputStream
+import kotlin.math.max
+
+/**
+ * Bilibili official `.webmask` parser & lightweight lazy-decompressing frame provider.
+ *
+ * Binary layout:
+ * - Header (16 bytes): `"MASK"` (4B), version (int32 BE), reserved (4B), segmentCount (int32 BE)
+ * - Index table (`segmentCount * 16` bytes): `[timeMs: int64 BE, offset: int64 BE]`
+ * - Segment payloads: gzip-compressed blobs containing 16-byte header + concatenated
+ *   `data:image/svg+xml;base64,...` SVG frames with `<path d="..." />`.
+ */
+class DanmakuWebMask internal constructor(
+    private val rawBytes: ByteArray,
+    private val segmentTimesMs: LongArray,
+    private val segmentOffsets: IntArray,
+    private val fps: Int,
+) {
+    data class MaskFrame(
+        val timeMs: Long,
+        val viewBoxWidth: Float,
+        val viewBoxHeight: Float,
+        val pathDataList: List<String>,
+    )
+
+    private val segmentCache =
+        object : LinkedHashMap<Int, List<MaskFrame>>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<MaskFrame>>?): Boolean = size > 3
+        }
+
+    val segmentCount: Int get() = segmentTimesMs.size
+
+    fun frameAt(positionMs: Long): MaskFrame? {
+        if (segmentTimesMs.isEmpty() || positionMs < 0L) return null
+        val segIdx = findSegmentIndex(positionMs)
+        if (segIdx < 0) return null
+        val frames = getOrDecodeSegment(segIdx)
+        if (frames.isEmpty()) return null
+        var lo = 0
+        var hi = frames.lastIndex
+        var best = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (frames[mid].timeMs <= positionMs) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return if (best >= 0) frames[best] else null
+    }
+
+    private fun findSegmentIndex(positionMs: Long): Int {
+        var lo = 0
+        var hi = segmentTimesMs.lastIndex
+        var best = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (segmentTimesMs[mid] <= positionMs) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    private fun getOrDecodeSegment(segIdx: Int): List<MaskFrame> {
+        synchronized(segmentCache) {
+            segmentCache[segIdx]?.let { return it }
+        }
+        val start = segmentOffsets[segIdx]
+        val end = if (segIdx + 1 < segmentOffsets.size) segmentOffsets[segIdx + 1] else rawBytes.size
+        if (start < 0 || end <= start || end > rawBytes.size) return emptyList()
+        val segStartMs = segmentTimesMs[segIdx]
+        val segEndMs =
+            if (segIdx + 1 < segmentTimesMs.size) {
+                segmentTimesMs[segIdx + 1]
+            } else {
+                segStartMs + 10_000L
+            }
+        val decoded =
+            runCatching {
+                val decompressed = DanmakuWebMaskParser.gunzip(rawBytes, start, end - start)
+                DanmakuWebMaskParser.parseSegmentPayload(
+                    decompressed = decompressed,
+                    segmentStartMs = segStartMs,
+                    segmentEndMs = segEndMs,
+                    fps = fps,
+                )
+            }.getOrDefault(emptyList())
+        synchronized(segmentCache) {
+            segmentCache[segIdx] = decoded
+        }
+        return decoded
+    }
+}
+
+object DanmakuWebMaskParser {
+    private const val TAG = "DanmakuWebMask"
+    private const val MAX_MASK_FILE_BYTES = 12 * 1024 * 1024
+    private const val MAX_SEGMENTS = 4_000
+    private const val MAX_SEGMENT_UNCOMPRESSED_BYTES = 4 * 1024 * 1024
+    private const val SVG_DATA_URI_PREFIX = "data:image/svg+xml;base64,"
+
+    private val VIEWBOX_REGEX = Regex("viewBox\\s*=\\s*[\"']\\s*([0-9.+-]+)[\\s,]+([0-9.+-]+)[\\s,]+([0-9.+-]+)[\\s,]+([0-9.+-]+)\\s*[\"']")
+    private val WIDTH_REGEX = Regex("\\bwidth\\s*=\\s*[\"']\\s*([0-9.]+)")
+    private val HEIGHT_REGEX = Regex("\\bheight\\s*=\\s*[\"']\\s*([0-9.]+)")
+    private val PATH_D_REGEX = Regex("<path[^>]*\\bd\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+
+    suspend fun downloadAndParse(
+        rawUrl: String?,
+        fps: Int = 15,
+    ): DanmakuWebMask? {
+        val normalizedUrl = normalizeMaskUrl(rawUrl) ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                val request =
+                    Request.Builder()
+                        .url(normalizedUrl)
+                        .get()
+                        .header("Referer", "https://www.bilibili.com/")
+                        .build()
+                BiliClient.cdnOkHttp.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val body = resp.body ?: return@withContext null
+                    val contentLen = body.contentLength()
+                    if (contentLen > MAX_MASK_FILE_BYTES) {
+                        AppLog.w(TAG, "webmask skipped: too large ($contentLen bytes)")
+                        return@withContext null
+                    }
+                    val out = ByteArrayOutputStream(contentLen.coerceIn(4096L, 256 * 1024L).toInt())
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_MASK_FILE_BYTES) {
+                                AppLog.w(TAG, "webmask aborted: exceeded size cap")
+                                return@withContext null
+                            }
+                            out.write(buf, 0, read)
+                        }
+                    }
+                    parse(out.toByteArray(), fps = fps)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.d(TAG, "webmask fetch skipped: ${t.message}")
+                null
+            }
+        }
+    }
+
+    fun normalizeMaskUrl(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            else -> null
+        }
+    }
+
+    fun parse(
+        bytes: ByteArray,
+        fps: Int = 15,
+    ): DanmakuWebMask? {
+        if (bytes.size < 32) return null
+        if (bytes[0] != 'M'.code.toByte() ||
+            bytes[1] != 'A'.code.toByte() ||
+            bytes[2] != 'S'.code.toByte() ||
+            bytes[3] != 'K'.code.toByte()
+        ) {
+            return null
+        }
+        val header = ByteBuffer.wrap(bytes, 0, 16).order(ByteOrder.BIG_ENDIAN)
+        header.position(12)
+        val count = header.int
+        if (count <= 0 || count > MAX_SEGMENTS) return null
+        val tableBytes = count * 16
+        if (16 + tableBytes > bytes.size) return null
+
+        val times = LongArray(count)
+        val offsets = IntArray(count)
+        val table = ByteBuffer.wrap(bytes, 16, tableBytes).order(ByteOrder.BIG_ENDIAN)
+        for (i in 0 until count) {
+            times[i] = table.long
+            val off = table.long
+            if (off < 0L || off > bytes.size.toLong()) return null
+            offsets[i] = off.toInt()
+        }
+        return DanmakuWebMask(
+            rawBytes = bytes,
+            segmentTimesMs = times,
+            segmentOffsets = offsets,
+            fps = fps.coerceIn(1, 60),
+        )
+    }
+
+    internal fun gunzip(
+        src: ByteArray,
+        offset: Int,
+        length: Int,
+    ): ByteArray {
+        val out = ByteArrayOutputStream(minOf(length * 4, 65536).coerceAtLeast(1024))
+        val buf = ByteArray(8192)
+        var total = 0
+        GZIPInputStream(ByteArrayInputStream(src, offset, length)).use { gzip ->
+            while (true) {
+                val read = gzip.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_SEGMENT_UNCOMPRESSED_BYTES) break
+                out.write(buf, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    internal fun parseSegmentPayload(
+        decompressed: ByteArray,
+        segmentStartMs: Long,
+        segmentEndMs: Long,
+        fps: Int = 15,
+    ): List<DanmakuWebMask.MaskFrame> {
+        if (decompressed.size <= 16) return emptyList()
+        val text = String(decompressed, 16, decompressed.size - 16, Charsets.UTF_8)
+        val chunks = text.split(SVG_DATA_URI_PREFIX)
+        if (chunks.size <= 1) return emptyList()
+
+        val rawSvgs = ArrayList<String>(chunks.size - 1)
+        for (i in 1 until chunks.size) {
+            val b64 = extractBase64Token(chunks[i])
+            if (b64.isEmpty()) continue
+            val svgBytes = decodeBase64(b64) ?: continue
+            val svg = String(svgBytes, Charsets.UTF_8)
+            if (svg.contains("<path", ignoreCase = true)) {
+                rawSvgs.add(svg)
+            }
+        }
+        if (rawSvgs.isEmpty()) return emptyList()
+
+        val durationMs = max(1_000L, segmentEndMs - segmentStartMs)
+        val stepMs =
+            if (rawSvgs.size > 1) {
+                (durationMs.toDouble() / rawSvgs.size.toDouble()).toLong().coerceAtLeast((1000 / fps.coerceIn(1, 60)).toLong())
+            } else {
+                durationMs
+            }
+
+        val frames = ArrayList<DanmakuWebMask.MaskFrame>(rawSvgs.size)
+        for (idx in rawSvgs.indices) {
+            val frame = parseSvgFrame(rawSvgs[idx], timeMs = segmentStartMs + idx * stepMs) ?: continue
+            frames.add(frame)
+        }
+        return frames
+    }
+
+    internal fun parseSvgFrame(
+        svg: String,
+        timeMs: Long,
+    ): DanmakuWebMask.MaskFrame? {
+        val paths =
+            PATH_D_REGEX.findAll(svg)
+                .mapNotNull { m -> m.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } }
+                .toList()
+        if (paths.isEmpty()) return null
+
+        var vbW = 1920f
+        var vbH = 1080f
+        val vb = VIEWBOX_REGEX.find(svg)
+        if (vb != null) {
+            vbW = vb.groupValues[3].toFloatOrNull()?.takeIf { it > 0f } ?: vbW
+            vbH = vb.groupValues[4].toFloatOrNull()?.takeIf { it > 0f } ?: vbH
+        } else {
+            WIDTH_REGEX.find(svg)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { it > 0f }?.let { vbW = it }
+            HEIGHT_REGEX.find(svg)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { it > 0f }?.let { vbH = it }
+        }
+        return DanmakuWebMask.MaskFrame(
+            timeMs = timeMs,
+            viewBoxWidth = vbW,
+            viewBoxHeight = vbH,
+            pathDataList = paths,
+        )
+    }
+
+    private fun extractBase64Token(chunk: String): String {
+        val sb = StringBuilder(chunk.length)
+        for (ch in chunk) {
+            if ((ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '+' || ch == '/' || ch == '=') {
+                sb.append(ch)
+            } else if (ch == '\r' || ch == '\n' || ch == ' ') {
+                continue
+            } else {
+                break
+            }
+        }
+        return sb.toString()
+    }
+
+    private val B64_TABLE =
+        IntArray(128) { -1 }.apply {
+            for (i in 0..25) this['A'.code + i] = i
+            for (i in 0..25) this['a'.code + i] = 26 + i
+            for (i in 0..9) this['0'.code + i] = 52 + i
+            this['+'.code] = 62
+            this['/'.code] = 63
+        }
+
+    internal fun decodeBase64(input: String): ByteArray? {
+        if (input.isEmpty()) return null
+        val out = ByteArrayOutputStream((input.length * 3) / 4 + 4)
+        var acc = 0
+        var bits = 0
+        for (ch in input) {
+            if (ch == '=') break
+            val code = ch.code
+            if (code >= 128) continue
+            val v = B64_TABLE[code]
+            if (v < 0) continue
+            acc = (acc shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out.write((acc ushr bits) and 0xFF)
+            }
+        }
+        return out.toByteArray()
+    }
+}
+
+internal object SvgPathToAndroidPath {
+    fun appendToPath(
+        pathData: String,
+        scaleX: Float,
+        scaleY: Float,
+        offsetX: Float,
+        offsetY: Float,
+        out: Path,
+    ) {
+        val len = pathData.length
+        var i = 0
+        var cmd = 0.toChar()
+        var curX = 0f
+        var curY = 0f
+        var startX = 0f
+        var startY = 0f
+        var lastCtrlX = 0f
+        var lastCtrlY = 0f
+        var lastCmd = 0.toChar()
+
+        fun skipSep() {
+            while (i < len) {
+                val c = pathData[i]
+                if (c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t') i++ else break
+            }
+        }
+
+        fun hasNumber(): Boolean {
+            skipSep()
+            if (i >= len) return false
+            val c = pathData[i]
+            return c in '0'..'9' || c == '-' || c == '+' || c == '.'
+        }
+
+        fun nextFloat(): Float {
+            skipSep()
+            val start = i
+            if (i < len && (pathData[i] == '-' || pathData[i] == '+')) i++
+            var sawDot = false
+            while (i < len) {
+                val c = pathData[i]
+                if (c in '0'..'9') {
+                    i++
+                } else if (c == '.' && !sawDot) {
+                    sawDot = true
+                    i++
+                } else if (c == 'e' || c == 'E') {
+                    i++
+                    if (i < len && (pathData[i] == '-' || pathData[i] == '+')) i++
+                } else {
+                    break
+                }
+            }
+            if (i == start) return 0f
+            return pathData.substring(start, i).toFloatOrNull() ?: 0f
+        }
+
+        fun sx(x: Float): Float = offsetX + x * scaleX
+        fun sy(y: Float): Float = offsetY + y * scaleY
+
+        while (i < len) {
+            skipSep()
+            if (i >= len) break
+            val ch = pathData[i]
+            if (ch.isLetter()) {
+                cmd = ch
+                i++
+            } else if (cmd == 0.toChar()) {
+                break
+            }
+
+            when (cmd) {
+                'M', 'm' -> {
+                    var first = true
+                    while (hasNumber()) {
+                        val x = nextFloat()
+                        val y = nextFloat()
+                        if (cmd == 'm') {
+                            curX += x
+                            curY += y
+                        } else {
+                            curX = x
+                            curY = y
+                        }
+                        if (first) {
+                            out.moveTo(sx(curX), sy(curY))
+                            startX = curX
+                            startY = curY
+                            first = false
+                        } else {
+                            out.lineTo(sx(curX), sy(curY))
+                        }
+                    }
+                    lastCmd = cmd
+                }
+
+                'L', 'l' -> {
+                    while (hasNumber()) {
+                        val x = nextFloat()
+                        val y = nextFloat()
+                        if (cmd == 'l') {
+                            curX += x
+                            curY += y
+                        } else {
+                            curX = x
+                            curY = y
+                        }
+                        out.lineTo(sx(curX), sy(curY))
+                    }
+                    lastCmd = cmd
+                }
+
+                'H', 'h' -> {
+                    while (hasNumber()) {
+                        val x = nextFloat()
+                        curX = if (cmd == 'h') curX + x else x
+                        out.lineTo(sx(curX), sy(curY))
+                    }
+                    lastCmd = cmd
+                }
+
+                'V', 'v' -> {
+                    while (hasNumber()) {
+                        val y = nextFloat()
+                        curY = if (cmd == 'v') curY + y else y
+                        out.lineTo(sx(curX), sy(curY))
+                    }
+                    lastCmd = cmd
+                }
+
+                'C', 'c' -> {
+                    while (hasNumber()) {
+                        var x1 = nextFloat()
+                        var y1 = nextFloat()
+                        var x2 = nextFloat()
+                        var y2 = nextFloat()
+                        var x = nextFloat()
+                        var y = nextFloat()
+                        if (cmd == 'c') {
+                            x1 += curX; y1 += curY
+                            x2 += curX; y2 += curY
+                            x += curX; y += curY
+                        }
+                        out.cubicTo(sx(x1), sy(y1), sx(x2), sy(y2), sx(x), sy(y))
+                        lastCtrlX = x2
+                        lastCtrlY = y2
+                        curX = x
+                        curY = y
+                    }
+                    lastCmd = cmd
+                }
+
+                'S', 's' -> {
+                    while (hasNumber()) {
+                        val x1 =
+                            if (lastCmd == 'C' || lastCmd == 'c' || lastCmd == 'S' || lastCmd == 's') {
+                                2f * curX - lastCtrlX
+                            } else {
+                                curX
+                            }
+                        val y1 =
+                            if (lastCmd == 'C' || lastCmd == 'c' || lastCmd == 'S' || lastCmd == 's') {
+                                2f * curY - lastCtrlY
+                            } else {
+                                curY
+                            }
+                        var x2 = nextFloat()
+                        var y2 = nextFloat()
+                        var x = nextFloat()
+                        var y = nextFloat()
+                        if (cmd == 's') {
+                            x2 += curX; y2 += curY
+                            x += curX; y += curY
+                        }
+                        out.cubicTo(sx(x1), sy(y1), sx(x2), sy(y2), sx(x), sy(y))
+                        lastCtrlX = x2
+                        lastCtrlY = y2
+                        curX = x
+                        curY = y
+                        lastCmd = cmd
+                    }
+                }
+
+                'Q', 'q' -> {
+                    while (hasNumber()) {
+                        var x1 = nextFloat()
+                        var y1 = nextFloat()
+                        var x = nextFloat()
+                        var y = nextFloat()
+                        if (cmd == 'q') {
+                            x1 += curX; y1 += curY
+                            x += curX; y += curY
+                        }
+                        out.quadTo(sx(x1), sy(y1), sx(x), sy(y))
+                        lastCtrlX = x1
+                        lastCtrlY = y1
+                        curX = x
+                        curY = y
+                    }
+                    lastCmd = cmd
+                }
+
+                'T', 't' -> {
+                    while (hasNumber()) {
+                        val x1 =
+                            if (lastCmd == 'Q' || lastCmd == 'q' || lastCmd == 'T' || lastCmd == 't') {
+                                2f * curX - lastCtrlX
+                            } else {
+                                curX
+                            }
+                        val y1 =
+                            if (lastCmd == 'Q' || lastCmd == 'q' || lastCmd == 'T' || lastCmd == 't') {
+                                2f * curY - lastCtrlY
+                            } else {
+                                curY
+                            }
+                        var x = nextFloat()
+                        var y = nextFloat()
+                        if (cmd == 't') {
+                            x += curX; y += curY
+                        }
+                        out.quadTo(sx(x1), sy(y1), sx(x), sy(y))
+                        lastCtrlX = x1
+                        lastCtrlY = y1
+                        curX = x
+                        curY = y
+                        lastCmd = cmd
+                    }
+                }
+
+                'Z', 'z' -> {
+                    out.close()
+                    curX = startX
+                    curY = startY
+                    lastCmd = cmd
+                }
+
+                else -> {
+                    // Skip unrecognized command arguments safely.
+                    while (hasNumber()) nextFloat()
+                }
+            }
+        }
+    }
+}

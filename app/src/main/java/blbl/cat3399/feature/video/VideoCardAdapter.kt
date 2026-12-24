@@ -87,6 +87,18 @@ class VideoCardAdapter(
         return index
     }
 
+    fun insertAt(position: Int, card: VideoCard): Int {
+        val key = stableKeyFor(card)
+        if (items.any { stableKeyFor(it) == key }) return -1
+        val target = position.coerceIn(0, items.size)
+        items.add(target, card)
+        notifyItemInserted(target)
+        if (target + 1 < items.size) {
+            notifyItemRangeChanged(target + 1, items.size - target - 1)
+        }
+        return target
+    }
+
     override fun getItemId(position: Int): Long {
         val item = items[position]
         val key = stableKeyFor(item)

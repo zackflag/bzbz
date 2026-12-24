@@ -6,10 +6,15 @@ import android.content.Intent
 import android.net.Uri
 import android.app.Activity
 import android.app.Application
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Rational
 import android.util.TypedValue
 import android.view.FocusFinder
 import android.view.KeyEvent
@@ -64,6 +69,9 @@ import blbl.cat3399.core.api.video.VideoSubtitle
 import blbl.cat3399.core.api.video.VideoTrackInfo
 import blbl.cat3399.core.api.video.VideoTrack
 import blbl.cat3399.core.api.SponsorBlockApi
+import blbl.cat3399.core.cast.BiliCastPlaybackBridge
+import blbl.cat3399.core.cast.BiliCastPlaybackState
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.DanmakuShield
 import blbl.cat3399.core.model.VideoCard
@@ -81,9 +89,11 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.core.ui.popup.PopupHost
 import blbl.cat3399.core.util.Format as BlblFormat
 import blbl.cat3399.feature.my.BangumiDetailActivity
+import blbl.cat3399.feature.player.danmaku.DanmakuDuplicateMerger
 import blbl.cat3399.feature.player.danmaku.DanmakuSessionSettings
 import blbl.cat3399.feature.player.danmaku.DanmakuFontWeight
 import blbl.cat3399.feature.player.danmaku.DanmakuLaneDensity
+import blbl.cat3399.feature.player.danmaku.DanmakuWebMaskParser
 import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import blbl.cat3399.feature.player.engine.DashPlaybackCatalogResolver
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
@@ -296,6 +306,11 @@ class PlayerActivity : BaseActivity() {
     private val danmakuLoadingSegments = HashSet<Int>()
     internal val danmakuSegmentItems = LinkedHashMap<Int, List<blbl.cat3399.core.model.Danmaku>>()
     private var danmakuLoadJob: kotlinx.coroutines.Job? = null
+    private var danmakuSeg1RetryJob: kotlinx.coroutines.Job? = null
+    private var danmakuSeg1RetryCount: Int = 0
+    internal var currentDmMaskUrl: String? = null
+    internal var currentDmMaskFps: Int = 15
+    private var danmakuMaskLoadJob: kotlinx.coroutines.Job? = null
     private var danmakuLoadGeneration: Int = 0
     private var lastDanmakuPrefetchAtMs: Long = 0L
     internal var playbackConstraints: PlaybackConstraints = PlaybackConstraints()
@@ -320,6 +335,106 @@ class PlayerActivity : BaseActivity() {
     internal var currentViewDurationMs: Long? = null
     private var exitCleanupRequested: Boolean = false
     private var exitCleanupReason: String? = null
+    private val biliCastBridge =
+        object : BiliCastPlaybackBridge {
+            override fun currentState(): BiliCastPlaybackState {
+                val eng = player
+                return BiliCastPlaybackState(
+                    isPlaying = eng?.isPlaying == true,
+                    positionMs = eng?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                    durationMs = eng?.duration?.takeIf { it > 0L } ?: currentViewDurationMs ?: 0L,
+                    title = currentMainTitle.orEmpty(),
+                )
+            }
+
+            override fun onCastPlay() {
+                player?.play()
+            }
+
+            override fun onCastPause() {
+                player?.pause()
+            }
+
+            override fun onCastStop() {
+                finish()
+            }
+
+            override fun onCastSeekTo(positionMs: Long) {
+                val eng = player ?: return
+                eng.seekTo(positionMs.coerceAtLeast(0L))
+                binding.danmakuView.notifySeek(positionMs.coerceAtLeast(0L))
+            }
+        }
+
+    internal fun isPipSupportedOnDevice(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    internal fun enterPipModeIfSupported(): Boolean {
+        if (!isPipSupportedOnDevice()) {
+            AppToast.show(this, "当前设备不支持画中画（PiP）")
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val w = currentVideoContentWidth?.takeIf { it > 0 } ?: 16
+            val h = currentVideoContentHeight?.takeIf { it > 0 } ?: 9
+            val safeRatio =
+                Rational(w, h).let { r ->
+                    val f = r.toFloat()
+                    when {
+                        f < 0.45f -> Rational(9, 20)
+                        f > 2.35f -> Rational(235, 100)
+                        else -> r
+                    }
+                }
+            return runCatching {
+                setControlsVisible(false)
+                if (isSettingsPanelVisible()) hideSettingsPanel()
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(safeRatio)
+                        .build(),
+                )
+            }.onFailure { t ->
+                AppLog.w("Player", "enterPictureInPictureMode failed", t)
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    private fun isCurrentlyInPipMode(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+
+    private fun shouldKeepPlayingInBackground(): Boolean {
+        if (exitCleanupRequested || isFinishing || isDestroyed || isChangingConfigurations) return false
+        if (isCurrentlyInPipMode()) return true
+        return session.backgroundAudioEnabled && (player?.isPlaying == true || player?.playWhenReady == true)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (
+            BiliClient.prefs.playerAutoPipEnabled &&
+            isPipSupportedOnDevice() &&
+            !isCurrentlyInPipMode() &&
+            !exitCleanupRequested &&
+            !isFinishing &&
+            player?.isPlaying == true
+        ) {
+            enterPipModeIfSupported()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            setControlsVisible(false)
+            if (isSettingsPanelVisible()) hideSettingsPanel()
+        }
+    }
     private var exitTraceStartAtMs: Long = 0L
     private var exitTraceStartTrigger: String? = null
     @Volatile
@@ -842,10 +957,13 @@ class PlayerActivity : BaseActivity() {
                 allowBottom = prefs.danmakuAllowBottom,
                 allowColor = prefs.danmakuAllowColor,
                 allowSpecial = prefs.danmakuAllowSpecial,
+                mergeDuplicates = prefs.danmakuMergeDuplicates,
+                smartMaskEnabled = prefs.danmakuSmartMaskEnabled,
             ),
             debugEnabled = prefs.playerDebugEnabled,
             engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
             superResolutionMode = SuperResolutionMode.fromPrefValue(prefs.playerSuperResolution),
+            backgroundAudioEnabled = prefs.playerBackgroundAudioEnabled,
         )
         if (sessionOverrideJson != null) {
             session = session.restoreFromEngineSwitchJsonString(sessionOverrideJson)
@@ -896,6 +1014,7 @@ class PlayerActivity : BaseActivity() {
         binding.danmakuView.setIsPlayingProvider { player?.isPlaying == true }
         binding.danmakuView.setPlaybackSpeedProvider { player?.playbackSpeed ?: 1.0f }
         binding.danmakuView.setConfigProvider { session.danmaku.toConfig() }
+        binding.danmakuView.setSmartMaskEnabled(session.danmaku.smartMaskEnabled)
         if (engine.capabilities.subtitlesSupported && exo != null) {
             configureSubtitleView()
         }
@@ -1821,6 +1940,14 @@ class PlayerActivity : BaseActivity() {
             transientPlaybackResumeRequested = null
         }
         super.onStop()
+        val keepPlayingBg = shouldKeepPlayingInBackground()
+        if (keepPlayingBg) {
+            if (!isCurrentlyInPipMode()) {
+                PlaybackAudioService.start(this, currentMainTitle ?: binding.tvTitle.text?.toString())
+            }
+            return
+        }
+        PlaybackAudioService.stop(this)
         player?.pause()
         if ((exitCleanupRequested || isFinishing) && !isChangingConfigurations) {
             val tDetach = SystemClock.elapsedRealtime()
@@ -1842,6 +1969,8 @@ class PlayerActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
+        BiliCastReceiver.registerPlaybackBridge(biliCastBridge)
+        PlaybackAudioService.stop(this)
         val engine = player ?: return
         val exo = (engine as? ExoPlayerEngine)?.exoPlayer
         if (!resumeAfterDecoderRelease) return
@@ -1887,7 +2016,9 @@ class PlayerActivity : BaseActivity() {
         trace?.log("activity:onPause")
         // Pause as early as possible when leaving foreground (e.g. Home key).
         // Some TV boxes have vendor bugs with SurfaceView + codec when the surface is being torn down.
-        player?.pause()
+        if (!shouldKeepPlayingInBackground()) {
+            player?.pause()
+        }
         super.onPause()
         if (exitTraceStartAtMs > 0L) {
             exitTraceLog("lifecycle:onPause:afterSuper")
@@ -1915,6 +2046,8 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        BiliCastReceiver.unregisterPlaybackBridge(biliCastBridge)
+        PlaybackAudioService.stop(this)
         val t0 = SystemClock.elapsedRealtime()
         exitTraceDestroyAtMs = t0
         if (exitCleanupRequested || isFinishing || exitTraceStartAtMs > 0L) {
@@ -3390,8 +3523,33 @@ class PlayerActivity : BaseActivity() {
         danmakuShield = meta.shield
         danmakuSegmentTotal = meta.segmentTotal
         danmakuSegmentSizeMs = meta.segmentSizeMs.coerceAtLeast(1)
+        danmakuSeg1RetryCount = 0
         danmakuLoadedSegments.clear()
         danmakuSegmentItems.clear()
+    }
+
+    internal fun ensureDanmakuWebMaskLoaded(maskUrl: String?, fps: Int = 15) {
+        currentDmMaskUrl = maskUrl
+        currentDmMaskFps = fps
+        binding.danmakuView.setSmartMaskEnabled(session.danmaku.smartMaskEnabled)
+        if (!session.danmaku.smartMaskEnabled || maskUrl.isNullOrBlank()) {
+            danmakuMaskLoadJob?.cancel()
+            danmakuMaskLoadJob = null
+            if (maskUrl.isNullOrBlank()) {
+                binding.danmakuView.setWebMask(null)
+            }
+            return
+        }
+        val requestCid = currentCid
+        val requestToken = autoResumeToken
+        danmakuMaskLoadJob?.cancel()
+        danmakuMaskLoadJob =
+            lifecycleScope.launch {
+                val mask = DanmakuWebMaskParser.downloadAndParse(maskUrl, fps = fps)
+                if (requestToken == autoResumeToken && currentCid == requestCid && session.danmaku.smartMaskEnabled) {
+                    binding.danmakuView.setWebMask(mask)
+                }
+            }
     }
 
     internal fun reloadDanmakuForCurrentSession() {
@@ -3482,7 +3640,13 @@ class PlayerActivity : BaseActivity() {
                         }
                         val before = list.size
                         val filtered = if (shield != null) list.filter(shield::allow) else list
-                        val sorted = if (filtered.size <= 1) filtered else filtered.sortedBy { it.timeMs }
+                        val sortedRaw = if (filtered.size <= 1) filtered else filtered.sortedBy { it.timeMs }
+                        val sorted =
+                            if (session.danmaku.mergeDuplicates) {
+                                DanmakuDuplicateMerger.merge(sortedRaw)
+                            } else {
+                                sortedRaw
+                            }
                         val after = sorted.size
                         if (debugEnabled) {
                             val minMs = sorted.firstOrNull()?.timeMs ?: -1
@@ -3506,6 +3670,19 @@ class PlayerActivity : BaseActivity() {
                         }
                         danmakuLoadingSegments.removeAll(requestSegments)
                         danmakuLoadedSegments.addAll(loaded)
+                        if (1 in requestSegments && 1 !in loaded && danmakuSeg1RetryCount < 2) {
+                            danmakuSeg1RetryCount++
+                            val retryAttempt = danmakuSeg1RetryCount
+                            danmakuSeg1RetryJob?.cancel()
+                            danmakuSeg1RetryJob =
+                                lifecycleScope.launch {
+                                    delay(2_000L * retryAttempt)
+                                    if (loadGeneration == danmakuLoadGeneration && currentCid == requestCid && !danmakuLoadedSegments.contains(1)) {
+                                        AppLog.i("Player", "retrying danmaku seg=1 attempt=$retryAttempt cid=$requestCid")
+                                        requestDanmakuSegmentsForPosition(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, immediate = true)
+                                    }
+                                }
+                        }
                         if (loaded.isEmpty()) return@withContext
 
                         var appendedAny = false
@@ -3533,6 +3710,8 @@ class PlayerActivity : BaseActivity() {
         danmakuLoadGeneration++
         danmakuLoadJob?.cancel()
         danmakuLoadJob = null
+        danmakuSeg1RetryJob?.cancel()
+        danmakuSeg1RetryJob = null
         danmakuLoadingSegments.clear()
         if (::session.isInitialized && session.debugEnabled) {
             AppLog.d("Player", "danmaku loading canceled reason=$reason generation=$danmakuLoadGeneration")

@@ -18,10 +18,19 @@ enum class SettingId(
     GaiaVgate("gaia_vgate"),
     ClearCache("clear_cache"),
     ConfigTransfer("config_transfer"),
+    CloudConfigSync("cloud_config_sync"),
+    BiliCastReceiverEnabled("bilicast_receiver_enabled"),
+    BiliCastDeviceName("bilicast_device_name"),
     ClearLogin("clear_login"),
 
     // 页面设置
     StartupPage("startup_page"),
+    ContentFilterEnabled("content_filter_enabled"),
+    ContentFilterKeywords("content_filter_keywords"),
+    ContentFilterBlockedUps("content_filter_blocked_ups"),
+    ContentFilterMinDuration("content_filter_min_duration"),
+    ContentFilterBlockSponsored("content_filter_block_sponsored"),
+    ContentFilterBlockVertical("content_filter_block_vertical"),
     CustomPageEnabled("custom_page_enabled"),
     CustomPageContent("custom_page_content"),
     GridSpanCount("grid_span_count"),
@@ -53,6 +62,8 @@ enum class SettingId(
     PlayerAutoFrameRateMode("player_auto_frame_rate_mode"),
     PlayerHighEnergyBarEnabled("player_high_energy_bar_enabled"),
     PlayerSkipBangumiOpEdEnabled("player_skip_bangumi_op_ed_enabled"),
+    PlayerBackgroundAudioEnabled("player_background_audio_enabled"),
+    PlayerAutoPipEnabled("player_auto_pip_enabled"),
     PlayerCdnPreference("player_cdn_preference"),
     LiveHighBitrateEnabled("live_high_bitrate_enabled"),
     PlayerSpeed("player_speed"),
@@ -110,6 +121,8 @@ enum class SettingId(
     DanmakuAllowBottom("danmaku_allow_bottom"),
     DanmakuAllowColor("danmaku_allow_color"),
     DanmakuAllowSpecial("danmaku_allow_special"),
+    DanmakuMergeDuplicates("danmaku_merge_duplicates"),
+    DanmakuSmartMaskEnabled("danmaku_smart_mask_enabled"),
 
     // 关于应用
     PlayerKernelCheck("player_kernel_check"),

@@ -196,6 +196,10 @@ internal class WebVideoMapper(
     ): VideoPlayerInfo {
         val subtitles = parseSubtitles(data.optJSONObject("subtitle")?.optJSONArray("subtitles"))
         val chapters = parseViewPoints(data.optJSONArray("view_points"))
+        val dmMask = data.optJSONObject("dm_mask")
+        val dmMaskUrl =
+            dmMask?.optString("mask_url", "")?.trim()?.takeIf { it.isNotBlank() }
+        val dmMaskFps = dmMask?.optInt("fps", 15)?.takeIf { it > 0 } ?: 15
         return VideoPlayerInfo(
             source = source,
             request = request,
@@ -203,6 +207,8 @@ internal class WebVideoMapper(
             needLoginSubtitle = data.optBoolean("need_login_subtitle", false),
             resume = parseResume(data),
             chapters = chapters,
+            dmMaskUrl = dmMaskUrl,
+            dmMaskFps = dmMaskFps,
         )
     }
 

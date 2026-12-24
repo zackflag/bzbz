@@ -95,6 +95,7 @@ private object LivePlayerSettingKeys {
     const val QUALITY = "quality"
     const val LINE = "line"
     const val HIGH_BITRATE = "high_bitrate"
+    const val DANMAKU_HISTORY = "danmaku_history"
     const val AUDIO_BALANCE = "audio_balance"
     const val PLAYER_ENGINE = "player_engine"
     const val DEBUG_INFO = "debug_info"
@@ -200,6 +201,7 @@ class LivePlayerActivity : BaseActivity() {
     private var messageClient: LiveMessageClient? = null
     private var liveDanmakuBaseUptimeMs: Long = 0L
     private var liveDanmakuLastAppendMs: Int = Int.MIN_VALUE
+    private val liveDanmakuHistory = ArrayDeque<String>(205)
     private var temporarySuperChatPreviewStarted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -239,9 +241,12 @@ class LivePlayerActivity : BaseActivity() {
             intent.getStringExtra(EXTRA_ENGINE_SWITCH_SESSION_JSON)
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
+        val remembered = LiveRoomPreferenceStore.load(prefs, roomId)
         session =
             LiveSession(
                 engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
+                targetQn = remembered?.targetQn ?: 0,
+                lineOrder = remembered?.lineOrder ?: 1,
                 highBitrateEnabled = prefs.liveHighBitrateEnabled,
                 danmaku = DanmakuSessionSettings(
                     enabled = prefs.danmakuEnabled,
@@ -1033,6 +1038,7 @@ class LivePlayerActivity : BaseActivity() {
                     LivePlayerSettingKeys.QUALITY -> showQualityDialog()
                     LivePlayerSettingKeys.LINE -> showLineDialog()
                     LivePlayerSettingKeys.HIGH_BITRATE -> toggleLiveHighBitrate()
+                    LivePlayerSettingKeys.DANMAKU_HISTORY -> showLiveDanmakuHistoryDialog()
                     LivePlayerSettingKeys.AUDIO_BALANCE -> showAudioBalanceDialog()
                     LivePlayerSettingKeys.PLAYER_ENGINE -> showPlayerEngineDialog()
                     LivePlayerSettingKeys.DEBUG_INFO -> {
@@ -1136,6 +1142,11 @@ class LivePlayerActivity : BaseActivity() {
                     key = LivePlayerSettingKeys.HIGH_BITRATE,
                     title = "提高直播码率",
                     subtitle = if (session.highBitrateEnabled) "开" else "关",
+                ),
+                PlayerSettingsAdapter.SettingItem(
+                    key = LivePlayerSettingKeys.DANMAKU_HISTORY,
+                    title = "弹幕历史",
+                    subtitle = "${liveDanmakuHistory.size} 条",
                 ),
                 PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.AUDIO_BALANCE, title = "音量均衡", subtitle = balanceLabel),
                 PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.PLAYER_ENGINE, title = "播放器内核", subtitle = engineLabel),
@@ -1749,6 +1760,14 @@ class LivePlayerActivity : BaseActivity() {
 
     private fun appendLiveDanmakuEvents(events: List<LiveMessageClient.LiveDanmakuEvent>) {
         if (events.isEmpty()) return
+        val timeText = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+        for (ev in events) {
+            val clean = ev.text.trim()
+            if (clean.isNotEmpty()) {
+                if (liveDanmakuHistory.size >= 200) liveDanmakuHistory.removeFirst()
+                liveDanmakuHistory.addLast("$timeText  $clean")
+            }
+        }
         if (!session.danmaku.enabled) return
         if (player == null) return
         val out = ArrayList<Danmaku>(events.size)
@@ -1766,6 +1785,20 @@ class LivePlayerActivity : BaseActivity() {
             )
         }
         binding.danmakuView.appendDanmakus(out, maxItems = 2000, alreadySorted = true)
+    }
+
+    private fun showLiveDanmakuHistoryDialog() {
+        val items = liveDanmakuHistory.asReversed().toList()
+        if (items.isEmpty()) {
+            AppToast.show(this, "当前直播间暂无弹幕记录")
+            return
+        }
+        AppPopup.singleChoice(
+            context = this,
+            title = "直播弹幕历史（最近 ${items.size} 条）",
+            items = items,
+            checkedIndex = 0,
+        ) { _, _ -> }
     }
 
     private fun loadInitialSuperChats(roomId: Long) {
@@ -1900,6 +1933,7 @@ class LivePlayerActivity : BaseActivity() {
         ) { which, _ ->
             val picked = optionsAvailable.getOrNull(which) ?: return@singleChoice
             session = session.copy(targetQn = picked, lineOrder = 1, originFailCount = 0)
+            LiveRoomPreferenceStore.save(BiliClient.prefs, roomId, targetQn = picked, lineOrder = 1)
             resetPlaybackRecoveryState()
             refreshSettings()
             restartLoadAndPlay(initial = false)
@@ -1932,6 +1966,12 @@ class LivePlayerActivity : BaseActivity() {
                     // User explicitly chooses an origin line: allow retrying origin mode.
                     session.copy(lineOrder = picked.order, originFailCount = 0)
                 }
+            LiveRoomPreferenceStore.save(
+                BiliClient.prefs,
+                roomId,
+                targetQn = session.targetQn,
+                lineOrder = picked.order,
+            )
             resetPlaybackRecoveryState()
             refreshSettings()
             restartLoadAndPlay(initial = false)

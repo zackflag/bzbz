@@ -2,6 +2,10 @@ package blbl.cat3399.feature.player.danmaku
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -33,6 +37,20 @@ class DanmakuView @JvmOverloads constructor(
     @Volatile private var invalidateFull: Boolean = true
     @Volatile private var invalidateTopPx: Int = 0
     @Volatile private var invalidateBottomPx: Int = 0
+
+    @Volatile private var webMask: DanmakuWebMask? = null
+    @Volatile private var smartMaskEnabled: Boolean = false
+    private val maskPath = Path()
+    private val maskPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFF000000.toInt()
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        }
+    private var lastMaskFrameTimeMs: Long = Long.MIN_VALUE
+    private var lastMaskWidth: Int = 0
+    private var lastMaskHeight: Int = 0
+    private var maskPathNonEmpty: Boolean = false
 
     // Keep danmaku anchored to the video edge; window insets made the first lane drift on 16:9 TVs.
     private val viewportTopInsetPx: Int = dp(2f)
@@ -169,6 +187,21 @@ class DanmakuView @JvmOverloads constructor(
         configProvider = provider
     }
 
+    fun setWebMask(mask: DanmakuWebMask?) {
+        webMask = mask
+        lastMaskFrameTimeMs = Long.MIN_VALUE
+        maskPathNonEmpty = false
+        maskPath.reset()
+        invalidate()
+    }
+
+    fun setSmartMaskEnabled(enabled: Boolean) {
+        if (smartMaskEnabled == enabled) return
+        smartMaskEnabled = enabled
+        lastMaskFrameTimeMs = Long.MIN_VALUE
+        invalidate()
+    }
+
     fun setDanmakus(list: List<Danmaku>) {
         player.setDanmakus(list)
         invalidate()
@@ -252,18 +285,78 @@ class DanmakuView @JvmOverloads constructor(
                 ?: 1f
 
         val t0 = if (debugEnabled) System.nanoTime() else 0L
-        player.draw(
-            canvas = canvas,
-            rawPositionMs = rawPos,
-            isPlaying = isPlaying,
-            playbackSpeed = speed,
-            config = cfg,
-        )
+        val activeMaskFrame =
+            if (smartMaskEnabled) {
+                webMask?.frameAt(rawPos)
+            } else {
+                null
+            }
+        if (activeMaskFrame != null && width > 0 && height > 0) {
+            if (activeMaskFrame.timeMs != lastMaskFrameTimeMs || width != lastMaskWidth || height != lastMaskHeight) {
+                rebuildMaskPath(activeMaskFrame, width, height)
+            }
+            if (maskPathNonEmpty) {
+                val saveCount = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+                player.draw(
+                    canvas = canvas,
+                    rawPositionMs = rawPos,
+                    isPlaying = isPlaying,
+                    playbackSpeed = speed,
+                    config = cfg,
+                )
+                canvas.drawPath(maskPath, maskPaint)
+                canvas.restoreToCount(saveCount)
+            } else {
+                player.draw(
+                    canvas = canvas,
+                    rawPositionMs = rawPos,
+                    isPlaying = isPlaying,
+                    playbackSpeed = speed,
+                    config = cfg,
+                )
+            }
+        } else {
+            player.draw(
+                canvas = canvas,
+                rawPositionMs = rawPos,
+                isPlaying = isPlaying,
+                playbackSpeed = speed,
+                config = cfg,
+            )
+        }
         if (debugEnabled) {
             val t1 = System.nanoTime()
             val drawNs = (t1 - t0).coerceAtLeast(0L)
             debugStats.recordDraw(nowUptimeMs = now, drawNs = drawNs)
         }
+    }
+
+    private fun rebuildMaskPath(
+        frame: DanmakuWebMask.MaskFrame,
+        viewW: Int,
+        viewH: Int,
+    ) {
+        lastMaskFrameTimeMs = frame.timeMs
+        lastMaskWidth = viewW
+        lastMaskHeight = viewH
+        maskPath.reset()
+        val vbW = frame.viewBoxWidth.takeIf { it > 0f } ?: viewW.toFloat()
+        val vbH = frame.viewBoxHeight.takeIf { it > 0f } ?: viewH.toFloat()
+        // Fit mask preserving video aspect ratio inside the player viewport.
+        val scale = minOf(viewW.toFloat() / vbW, viewH.toFloat() / vbH)
+        val offsetX = (viewW.toFloat() - vbW * scale) * 0.5f
+        val offsetY = (viewH.toFloat() - vbH * scale) * 0.5f
+        for (d in frame.pathDataList) {
+            SvgPathToAndroidPath.appendToPath(
+                pathData = d,
+                scaleX = scale,
+                scaleY = scale,
+                offsetX = offsetX,
+                offsetY = offsetY,
+                out = maskPath,
+            )
+        }
+        maskPathNonEmpty = !maskPath.isEmpty
     }
 
     private fun startPerfLoggingIfNeeded() {

@@ -11,6 +11,8 @@ import blbl.cat3399.core.ui.AppToast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -33,9 +35,12 @@ class VideoCardActionController(
     private val onOpenDetail: (VideoCard, Int) -> Unit,
     private val onOpenUp: (VideoCard) -> Unit,
     private val onCardRemoved: (String) -> Unit = {},
+    private val onCardRestored: ((VideoCard, Int) -> Unit)? = null,
     private val longPressActionProvider: () -> String = { BiliClient.prefs.videoCardLongPressAction },
 ) : VideoCardActionDelegate {
     private val inFlightActionKeys = HashSet<String>()
+    private var pendingDislikeReportKey: String? = null
+    private var pendingDislikeReportJob: Job? = null
 
     fun updateScope(
         context: Context,
@@ -54,12 +59,18 @@ class VideoCardActionController(
         card: VideoCard,
         position: Int,
     ): List<VideoCardQuickAction> {
-        return listOf(
-            VideoCardQuickAction.watchLater(context.getString(R.string.video_card_action_watch_later)),
-            VideoCardQuickAction.openDetail(context.getString(R.string.video_card_action_open_detail)),
-            VideoCardQuickAction.openUp(context.getString(R.string.video_card_action_open_up)),
-            VideoCardQuickAction.dismiss(context.getString(dismissActionLabelRes())),
-        )
+        return buildList {
+            add(VideoCardQuickAction.watchLater(context.getString(R.string.video_card_action_watch_later)))
+            add(VideoCardQuickAction.openDetail(context.getString(R.string.video_card_action_open_detail)))
+            add(VideoCardQuickAction.openUp(context.getString(R.string.video_card_action_open_up)))
+            add(VideoCardQuickAction.dismiss(context.getString(dismissActionLabelRes())))
+            if (dismissBehavior == VideoCardDismissBehavior.LocalNotInterested &&
+                onCardRestored != null &&
+                VideoCardVisibilityFilter.lastDismissedEntry() != null
+            ) {
+                add(VideoCardQuickAction.undoDismiss("撤销上次不感兴趣"))
+            }
+        }
     }
 
     override fun onActionSelected(
@@ -71,7 +82,8 @@ class VideoCardActionController(
             VideoCardQuickActionId.WATCH_LATER -> addToWatchLater(card)
             VideoCardQuickActionId.OPEN_DETAIL -> openDetail(card, position)
             VideoCardQuickActionId.OPEN_UP -> onOpenUp(card)
-            VideoCardQuickActionId.DISMISS -> dismissCard(card)
+            VideoCardQuickActionId.DISMISS -> dismissCard(card, position)
+            VideoCardQuickActionId.UNDO_DISMISS -> undoLastDismiss()
         }
     }
 
@@ -115,29 +127,59 @@ class VideoCardActionController(
         }
     }
 
-    private fun dismissCard(card: VideoCard) {
+    private fun undoLastDismiss() {
+        val restored = VideoCardVisibilityFilter.undoLastHidden()
+        if (restored == null) {
+            AppToast.show(context, "暂无可撤销的不感兴趣记录")
+            return
+        }
+        if (pendingDislikeReportKey == restored.stableKey) {
+            pendingDislikeReportJob?.cancel()
+            pendingDislikeReportJob = null
+            pendingDislikeReportKey = null
+        }
+        onCardRestored?.invoke(restored.card, restored.position)
+        AppToast.show(context, "已撤销不感兴趣：${restored.card.title.take(18)}")
+    }
+
+    private fun dismissCard(card: VideoCard, position: Int) {
         when (dismissBehavior) {
             VideoCardDismissBehavior.LocalNotInterested -> {
                 val actionKey = buildActionKey(card = card, suffix = "not_interested")
                 if (!markInFlight(actionKey)) return
 
                 val stableKey = card.stableKey()
-                VideoCardVisibilityFilter.hide(stableKey)
+                VideoCardVisibilityFilter.hideCard(card = card, position = position)
                 onCardRemoved(stableKey)
-                AppToast.show(context, context.getString(R.string.video_card_action_not_interested_done))
-
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            BiliApi.videoFeedbackDislike(card)
-                        }
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        AppLog.w("VideoCardAction", "report not interested failed stableKey=$stableKey", t)
-                    } finally {
-                        clearInFlight(actionKey)
+                val hint =
+                    if (onCardRestored != null) {
+                        "已标记不感兴趣（长按卡片可撤销）"
+                    } else {
+                        context.getString(R.string.video_card_action_not_interested_done)
                     }
-                }
+                AppToast.show(context, hint)
+
+                pendingDislikeReportKey = stableKey
+                pendingDislikeReportJob =
+                    scope.launch {
+                        try {
+                            if (onCardRestored != null) {
+                                delay(4_000L)
+                            }
+                            withContext(Dispatchers.IO) {
+                                BiliApi.videoFeedbackDislike(card)
+                            }
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            AppLog.w("VideoCardAction", "report not interested failed stableKey=$stableKey", t)
+                        } finally {
+                            if (pendingDislikeReportKey == stableKey) {
+                                pendingDislikeReportKey = null
+                                pendingDislikeReportJob = null
+                            }
+                            clearInFlight(actionKey)
+                        }
+                    }
             }
 
             else -> {
