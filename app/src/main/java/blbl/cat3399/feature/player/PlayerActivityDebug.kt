@@ -10,8 +10,10 @@ import androidx.media3.common.Format
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
 import blbl.cat3399.feature.player.engine.IjkPlayerEngine
+import blbl.cat3399.feature.player.engine.MultiConnectionHostLedger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -146,6 +148,13 @@ private fun PlayerActivity.buildDebugText(exo: ExoPlayer): String {
     sb.append("dropped=").append(debug.droppedFramesTotal)
     sb.append(" rebuffer=").append(debug.rebufferCount)
     sb.append(" sr=").append(player?.currentSuperResolutionDecision()?.debugSummary() ?: "OFF")
+    val mcState =
+        when {
+            !BiliClient.prefs.playerMultiConnectionEnabled -> "off"
+            MultiConnectionHostLedger.isRateLimitCoolingDown() -> "cool(${MultiConnectionHostLedger.rateLimitRemainingSec()}s)"
+            else -> "on"
+        }
+    sb.append(" mc=").append(mcState)
 
     runCatching { binding.danmakuView.getDebugStats() }.getOrNull()?.let { dm ->
         sb.append('\n')

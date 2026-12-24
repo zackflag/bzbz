@@ -358,6 +358,24 @@ class SettingsRenderer(
                         "点击测速",
                         "测试各 CDN 节点延迟与速率，并一键设为默认节点",
                     ),
+                    SettingEntry(
+                        SettingId.PlayerMultiConnectionEnabled,
+                        "多连接下载加速",
+                        if (prefs.playerMultiConnectionEnabled) "开" else "关",
+                        "并发分片下载提升高码率/弱网吞吐（仅 ExoPlayer 点播，限速自动回退单连接）",
+                    ),
+                    SettingEntry(
+                        SettingId.PlayerAutoFrameRateMode,
+                        "帧率自适应（AFR）",
+                        SettingsText.autoFrameRateModeText(prefs.playerAutoFrameRateMode),
+                        "电视端按影片帧率匹配屏幕刷新率，减少 24p/25p 画面抖动",
+                    ),
+                    SettingEntry(
+                        SettingId.PlayerHighEnergyBarEnabled,
+                        "高能进度条",
+                        if (prefs.playerHighEnergyBarEnabled) "开" else "关",
+                        "在播放进度条上方显示视频高能热度曲线",
+                    ),
                     SettingEntry(SettingId.PlayerSpeed, "默认播放速度", String.format(java.util.Locale.US, "%.2fx", prefs.playerSpeed), null),
                     SettingEntry(
                         SettingId.PlayerShortSeekStepSeconds,
@@ -390,6 +408,12 @@ class SettingsRenderer(
                         "自动跳过片段（空降助手）",
                         if (prefs.playerAutoSkipSegmentsEnabled) "开" else "关",
                         null,
+                    ),
+                    SettingEntry(
+                        SettingId.PlayerSkipBangumiOpEdEnabled,
+                        "自动跳过番剧片头/片尾",
+                        if (prefs.playerSkipBangumiOpEdEnabled) "开" else "关",
+                        "按 B 站官方分段自动跳过番剧 OP/ED（可独立于空降助手开启）",
                     ),
                     SettingEntry(
                         SettingId.PlayerAutoSkipSegmentCategories,

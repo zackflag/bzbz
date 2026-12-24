@@ -4,6 +4,7 @@ import blbl.cat3399.core.api.BiliApiSource
 import blbl.cat3399.core.api.video.AudioTrack
 import blbl.cat3399.core.api.video.VideoAudioKind
 import blbl.cat3399.core.api.video.VideoCardPage
+import blbl.cat3399.core.api.video.VideoChapter
 import blbl.cat3399.core.api.video.VideoCollectionKind
 import blbl.cat3399.core.api.video.VideoCollectionSection
 import blbl.cat3399.core.api.video.VideoCollectionSectionsPage
@@ -194,13 +195,33 @@ internal class WebVideoMapper(
         request: VideoPlayerInfoRequest,
     ): VideoPlayerInfo {
         val subtitles = parseSubtitles(data.optJSONObject("subtitle")?.optJSONArray("subtitles"))
+        val chapters = parseViewPoints(data.optJSONArray("view_points"))
         return VideoPlayerInfo(
             source = source,
             request = request,
             subtitles = subtitles,
             needLoginSubtitle = data.optBoolean("need_login_subtitle", false),
             resume = parseResume(data),
+            chapters = chapters,
         )
+    }
+
+    internal fun parseViewPoints(arr: JSONArray?): List<VideoChapter> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<VideoChapter>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val content = obj.optString("content", "").trim()
+            if (content.isBlank()) continue
+            val fromSec = obj.optDouble("from", Double.NaN)
+            val toSec = obj.optDouble("to", Double.NaN)
+            if (!fromSec.isFinite() || !toSec.isFinite()) continue
+            val startMs = (fromSec * 1000.0).toLong().coerceAtLeast(0L)
+            val endMs = (toSec * 1000.0).toLong().coerceAtLeast(0L)
+            if (endMs <= startMs) continue
+            out.add(VideoChapter(title = content, startMs = startMs, endMs = endMs))
+        }
+        return out.sortedBy { it.startMs }
     }
 
     fun parseVideoShot(

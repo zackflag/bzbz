@@ -1,0 +1,707 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
+package blbl.cat3399.feature.player.engine
+
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import blbl.cat3399.core.log.AppLog
+import blbl.cat3399.core.net.CdnUrlRewriter
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.ArrayDeque
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+import kotlin.math.roundToLong
+
+internal object MultiConnectionHostLedger {
+    private const val ENTRY_TTL_MS = 90_000L
+    private const val SLOW_PRUNE_RATIO = 6.0
+    private const val SLOW_REPROBE_MS = 60_000L
+    private const val BASE_BACKOFF_MS = 3_000L
+    private const val MAX_BACKOFF_MS = 60_000L
+    private const val RATE_LIMIT_COOLDOWN_MS = 180_000L
+
+    private data class HostStats(
+        var ewmaBytesPerSec: Double = 0.0,
+        var sampleCount: Int = 0,
+        var lastUpdatedMs: Long = 0L,
+        var consecutiveFailures: Int = 0,
+        var blockedUntilMs: Long = 0L,
+        var slowPrunedUntilMs: Long = 0L,
+    )
+
+    private val statsByHost = ConcurrentHashMap<String, HostStats>()
+    private val rateLimitCooldownUntilMs = AtomicLong(0L)
+    private val roundRobinCursor = AtomicInteger(0)
+
+    fun isRateLimitCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < rateLimitCooldownUntilMs.get()
+
+    fun rateLimitRemainingSec(nowMs: Long = System.currentTimeMillis()): Long =
+        ((rateLimitCooldownUntilMs.get() - nowMs) / 1000L).coerceAtLeast(0L)
+
+    fun markRateLimited(nowMs: Long = System.currentTimeMillis()) {
+        rateLimitCooldownUntilMs.set(nowMs + RATE_LIMIT_COOLDOWN_MS)
+    }
+
+    fun recordSuccess(
+        host: String,
+        bytes: Long,
+        durationMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val key = host.trim().lowercase(Locale.US)
+        if (key.isEmpty() || bytes <= 0L) return
+        val safeSec = durationMs.coerceAtLeast(1L) / 1000.0
+        val sampleBps = bytes / safeSec
+        val entry = statsByHost.computeIfAbsent(key) { HostStats() }
+        synchronized(entry) {
+            entry.ewmaBytesPerSec =
+                if (entry.sampleCount == 0 || nowMs - entry.lastUpdatedMs > ENTRY_TTL_MS) {
+                    sampleBps
+                } else {
+                    entry.ewmaBytesPerSec * 0.65 + sampleBps * 0.35
+                }
+            entry.sampleCount++
+            entry.lastUpdatedMs = nowMs
+            entry.consecutiveFailures = 0
+            entry.blockedUntilMs = 0L
+            entry.slowPrunedUntilMs = 0L
+        }
+        pruneSlowHostsLocked(nowMs)
+    }
+
+    fun recordFailure(
+        host: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val key = host.trim().lowercase(Locale.US)
+        if (key.isEmpty()) return
+        val entry = statsByHost.computeIfAbsent(key) { HostStats() }
+        synchronized(entry) {
+            entry.consecutiveFailures++
+            val shift = (entry.consecutiveFailures - 1).coerceAtMost(5)
+            val backoff = (BASE_BACKOFF_MS shl shift).coerceAtMost(MAX_BACKOFF_MS)
+            entry.blockedUntilMs = nowMs + backoff
+            entry.lastUpdatedMs = nowMs
+        }
+    }
+
+    fun estimatedAggregateBytesPerSec(
+        hosts: List<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Double {
+        var best = 0.0
+        for (h in hosts) {
+            val st = statsByHost[h.trim().lowercase(Locale.US)] ?: continue
+            val speed =
+                synchronized(st) {
+                    if (nowMs - st.lastUpdatedMs <= ENTRY_TTL_MS) st.ewmaBytesPerSec else 0.0
+                }
+            if (speed > best) best = speed
+        }
+        return best
+    }
+
+    fun pickCandidateIndex(
+        candidates: List<String>,
+        excludeIndices: Set<Int> = emptySet(),
+        preferFirstForHead: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        if (candidates.isEmpty()) return -1
+        if (preferFirstForHead && 0 !in excludeIndices) {
+            val firstHost = CdnUrlRewriter.extractHost(candidates[0]).orEmpty()
+            if (!isBlocked(firstHost, nowMs)) return 0
+        }
+
+        val eligible = ArrayList<Int>(candidates.size)
+        val nonBlockedFallback = ArrayList<Int>(candidates.size)
+        for (i in candidates.indices) {
+            if (i in excludeIndices) continue
+            val host = CdnUrlRewriter.extractHost(candidates[i]).orEmpty()
+            if (isBlocked(host, nowMs)) continue
+            nonBlockedFallback.add(i)
+            if (!isSlowPruned(host, nowMs)) {
+                eligible.add(i)
+            }
+        }
+        val pool =
+            when {
+                eligible.isNotEmpty() -> eligible
+                nonBlockedFallback.isNotEmpty() -> nonBlockedFallback
+                else -> candidates.indices.filterNot { it in excludeIndices }
+            }
+        if (pool.isEmpty()) return -1
+        if (pool.size == 1) return pool[0]
+
+        // Prefer unprobed candidates early so ledger learns fast; once sampled, pick weighted by speed.
+        val unprobed =
+            pool.firstOrNull { idx ->
+                val host = CdnUrlRewriter.extractHost(candidates[idx]).orEmpty()
+                val st = statsByHost[host]
+                st == null || synchronized(st) { st.sampleCount == 0 || nowMs - st.lastUpdatedMs > ENTRY_TTL_MS }
+            }
+        if (unprobed != null) return unprobed
+
+        var bestIdx = pool[0]
+        var bestSpeed = -1.0
+        val start = Math.floorMod(roundRobinCursor.getAndIncrement(), pool.size)
+        for (offset in pool.indices) {
+            val idx = pool[(start + offset) % pool.size]
+            val host = CdnUrlRewriter.extractHost(candidates[idx]).orEmpty()
+            val speed = statsByHost[host]?.let { synchronized(it) { it.ewmaBytesPerSec } } ?: 0.0
+            if (speed > bestSpeed * 1.15) {
+                bestSpeed = speed
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private fun isBlocked(host: String, nowMs: Long): Boolean {
+        val st = statsByHost[host] ?: return false
+        return synchronized(st) { nowMs < st.blockedUntilMs }
+    }
+
+    private fun isSlowPruned(host: String, nowMs: Long): Boolean {
+        val st = statsByHost[host] ?: return false
+        return synchronized(st) { nowMs < st.slowPrunedUntilMs }
+    }
+
+    private fun pruneSlowHostsLocked(nowMs: Long) {
+        var fastest = 0.0
+        for (st in statsByHost.values) {
+            synchronized(st) {
+                if (st.sampleCount >= 2 && nowMs - st.lastUpdatedMs <= ENTRY_TTL_MS && st.ewmaBytesPerSec > fastest) {
+                    fastest = st.ewmaBytesPerSec
+                }
+            }
+        }
+        if (fastest <= 0.0) return
+        val threshold = fastest / SLOW_PRUNE_RATIO
+        for (st in statsByHost.values) {
+            synchronized(st) {
+                if (st.sampleCount >= 2 && nowMs - st.lastUpdatedMs <= ENTRY_TTL_MS && st.ewmaBytesPerSec < threshold) {
+                    st.slowPrunedUntilMs = nowMs + SLOW_REPROBE_MS
+                }
+            }
+        }
+    }
+
+    internal fun resetForTest() {
+        statsByHost.clear()
+        rateLimitCooldownUntilMs.set(0L)
+        roundRobinCursor.set(0)
+    }
+}
+
+internal object MultiConnectionPlanner {
+    const val MIN_ACCELERATE_LENGTH_BYTES = 192L * 1024L
+    const val FIRST_CHUNK_BYTES = 64L * 1024L
+    const val MIN_CHUNK_BYTES = 256L * 1024L
+    const val MAX_CHUNK_BYTES = 1024L * 1024L
+    const val MAX_IN_FLIGHT_CHUNKS = 4
+    private const val TARGET_CHUNK_DURATION_SEC = 0.7
+
+    private val SUPPORTED_HOST_SUFFIXES =
+        listOf(
+            ".bilivideo.com",
+            ".bilivideo.cn",
+            ".bilivideo.net",
+            ".akamaized.net",
+        )
+
+    fun isSupportedMediaHost(url: String): Boolean {
+        val host = CdnUrlRewriter.extractHost(url) ?: return false
+        return SUPPORTED_HOST_SUFFIXES.any { host.endsWith(it) }
+    }
+
+    fun shouldAccelerate(
+        enabled: Boolean,
+        uriString: String,
+        requestedLength: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!enabled) return false
+        if (MultiConnectionHostLedger.isRateLimitCoolingDown(nowMs)) return false
+        if (requestedLength != C.LENGTH_UNSET.toLong() && requestedLength < MIN_ACCELERATE_LENGTH_BYTES) return false
+        return isSupportedMediaHost(uriString)
+    }
+
+    fun nextChunkSizeBytes(
+        isFirstChunk: Boolean,
+        estimatedBytesPerSec: Double,
+    ): Long {
+        if (isFirstChunk) return FIRST_CHUNK_BYTES
+        if (estimatedBytesPerSec <= 0.0) return MIN_CHUNK_BYTES
+        val target = (estimatedBytesPerSec * TARGET_CHUNK_DURATION_SEC).roundToLong()
+        return target.coerceIn(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+    }
+
+    fun parseContentRangeTotalLength(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return null
+        val totalStr = header.substring(slash + 1).trim()
+        if (totalStr == "*") return null
+        return totalStr.toLongOrNull()?.takeIf { it > 0L }
+    }
+}
+
+internal class MultiConnectionDataSourceFactory(
+    private val okHttpClient: OkHttpClient,
+    private val fallbackFactory: DataSource.Factory,
+    private val candidates: List<String>,
+    private val enabledProvider: () -> Boolean,
+    private val transferListener: TransferListener? = null,
+) : DataSource.Factory {
+    private val http11Client: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        okHttpClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    override fun createDataSource(): DataSource =
+        MultiConnectionDataSource(
+            http11Client = http11Client,
+            fallbackFactory = fallbackFactory,
+            candidates = candidates,
+            enabledProvider = enabledProvider,
+        ).also { ds ->
+            transferListener?.let(ds::addTransferListener)
+        }
+}
+
+internal class MultiConnectionDataSource(
+    private val http11Client: OkHttpClient,
+    private val fallbackFactory: DataSource.Factory,
+    private val candidates: List<String>,
+    private val enabledProvider: () -> Boolean,
+) : BaseDataSource(/* isNetwork = */ true) {
+    private class ChunkTask(
+        val startOffset: Long,
+        val expectedLength: Long,
+    ) {
+        val headerLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(1)
+
+        @Volatile
+        var httpCode: Int = -1
+
+        @Volatile
+        var totalEntityLength: Long? = null
+
+        @Volatile
+        var responseHeaders: Map<String, List<String>> = emptyMap()
+
+        @Volatile
+        var resolvedUri: Uri? = null
+
+        @Volatile
+        var bytes: ByteArray? = null
+
+        @Volatile
+        var error: IOException? = null
+
+        @Volatile
+        var rateLimited: Boolean = false
+
+        @Volatile
+        var rangeIgnored: Boolean = false
+
+        @Volatile
+        var activeCall: Call? = null
+
+        @Volatile
+        var future: Future<*>? = null
+
+        fun cancel() {
+            runCatching { activeCall?.cancel() }
+            runCatching { future?.cancel(true) }
+            headerLatch.countDown()
+            doneLatch.countDown()
+        }
+    }
+
+    private var delegatedFallback: DataSource? = null
+    private var activeCandidates: List<String> = emptyList()
+    private var activeDataSpec: DataSpec? = null
+    private var openedUri: Uri? = null
+    private var openedHeaders: Map<String, List<String>> = emptyMap()
+
+    private val closed = AtomicBoolean(false)
+    private val inFlightChunks = ArrayDeque<ChunkTask>()
+    private var currentChunk: ChunkTask? = null
+    private var currentChunkPos: Int = 0
+    private var nextScheduleOffset: Long = 0L
+    private var requestEndOffsetExclusive: Long = Long.MAX_VALUE
+    private var totalRemainingBytes: Long = C.LENGTH_UNSET.toLong()
+    private var openedAccelerated: Boolean = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        closeQuietly()
+        closed.set(false)
+        activeDataSpec = dataSpec
+
+        val urlList =
+            buildList {
+                addAll(candidates)
+                val specUrl = dataSpec.uri.toString()
+                if (specUrl.isNotBlank() && specUrl !in this) add(0, specUrl)
+            }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        activeCandidates = urlList
+
+        val primaryUrl = urlList.firstOrNull() ?: dataSpec.uri.toString()
+        if (!MultiConnectionPlanner.shouldAccelerate(enabledProvider(), primaryUrl, dataSpec.length)) {
+            return openDelegatedFallback(dataSpec)
+        }
+
+        val startPos = dataSpec.position.coerceAtLeast(0L)
+        val requestedLen = dataSpec.length
+        val initialChunkSize =
+            if (requestedLen != C.LENGTH_UNSET.toLong()) {
+                min(MultiConnectionPlanner.FIRST_CHUNK_BYTES, requestedLen)
+            } else {
+                MultiConnectionPlanner.FIRST_CHUNK_BYTES
+            }
+
+        transferInitializing(dataSpec)
+        val firstChunk = scheduleChunk(startOffset = startPos, chunkSize = initialChunkSize, preferFirst = true)
+        try {
+            if (!firstChunk.headerLatch.await(12, TimeUnit.SECONDS)) {
+                firstChunk.cancel()
+                throw IOException("Timed out waiting for multi-connection head chunk")
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            firstChunk.cancel()
+            throw InterruptedIOException("Interrupted while opening multi-connection DataSource")
+        }
+
+        if (firstChunk.rateLimited || firstChunk.rangeIgnored) {
+            firstChunk.cancel()
+            inFlightChunks.clear()
+            if (firstChunk.rateLimited) {
+                MultiConnectionHostLedger.markRateLimited()
+                AppLog.w(TAG, "multi-connection hit 412/429; cooling down 180s and falling back to single connection")
+            }
+            return openDelegatedFallback(dataSpec)
+        }
+
+        val err = firstChunk.error
+        if (err != null) {
+            firstChunk.cancel()
+            inFlightChunks.clear()
+            return openDelegatedFallback(dataSpec)
+        }
+
+        val totalLen = firstChunk.totalEntityLength
+        if (totalLen == null || totalLen <= startPos) {
+            firstChunk.cancel()
+            inFlightChunks.clear()
+            return openDelegatedFallback(dataSpec)
+        }
+
+        val availableFromPos = (totalLen - startPos).coerceAtLeast(0L)
+        val resolvedLength =
+            if (requestedLen != C.LENGTH_UNSET.toLong()) {
+                min(requestedLen, availableFromPos)
+            } else {
+                availableFromPos
+            }
+
+        requestEndOffsetExclusive = startPos + resolvedLength
+        totalRemainingBytes = resolvedLength
+        nextScheduleOffset = startPos + initialChunkSize
+        openedUri = firstChunk.resolvedUri ?: dataSpec.uri
+        openedHeaders = firstChunk.responseHeaders
+        openedAccelerated = true
+
+        val startedSpec = dataSpec.buildUpon().setUri(openedUri ?: dataSpec.uri).build()
+        transferStarted(startedSpec)
+        refillWindow()
+        return resolvedLength
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        delegatedFallback?.let { ds ->
+            val read = ds.read(buffer, offset, length)
+            if (read > 0) bytesTransferred(read)
+            return read
+        }
+
+        if (closed.get()) throw InterruptedIOException("MultiConnectionDataSource closed")
+        if (totalRemainingBytes == 0L) return C.RESULT_END_OF_INPUT
+
+        while (true) {
+            val active = currentChunk
+            if (active != null) {
+                val data = active.bytes
+                if (data != null && currentChunkPos < data.size) {
+                    val toCopy = min(length, data.size - currentChunkPos)
+                    System.arraycopy(data, currentChunkPos, buffer, offset, toCopy)
+                    currentChunkPos += toCopy
+                    if (totalRemainingBytes > 0L) {
+                        totalRemainingBytes = (totalRemainingBytes - toCopy).coerceAtLeast(0L)
+                    }
+                    bytesTransferred(toCopy)
+                    if (currentChunkPos >= data.size) {
+                        currentChunk = null
+                        currentChunkPos = 0
+                        refillWindow()
+                    }
+                    return toCopy
+                }
+                currentChunk = null
+                currentChunkPos = 0
+            }
+
+            if (totalRemainingBytes == 0L) return C.RESULT_END_OF_INPUT
+            refillWindow()
+
+            val next = inFlightChunks.pollFirst() ?: return C.RESULT_END_OF_INPUT
+            try {
+                next.doneLatch.await()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                closeQuietly()
+                throw InterruptedIOException("Interrupted while reading multi-connection chunk")
+            }
+
+            if (closed.get()) throw InterruptedIOException("MultiConnectionDataSource closed")
+            if (next.rateLimited) {
+                MultiConnectionHostLedger.markRateLimited()
+                AppLog.w(TAG, "multi-connection chunk hit 412/429; cooling down 180s")
+                throw next.error ?: IOException("Rate limited during multi-connection read (HTTP ${next.httpCode})")
+            }
+            next.error?.let { throw it }
+
+            val chunkBytes = next.bytes
+            if (chunkBytes == null || chunkBytes.isEmpty()) {
+                return C.RESULT_END_OF_INPUT
+            }
+            currentChunk = next
+            currentChunkPos = 0
+            refillWindow()
+        }
+    }
+
+    override fun getUri(): Uri? = delegatedFallback?.uri ?: openedUri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        delegatedFallback?.responseHeaders ?: openedHeaders
+
+    override fun close() {
+        closeQuietly()
+    }
+
+    private fun openDelegatedFallback(dataSpec: DataSpec): Long {
+        val ds = fallbackFactory.createDataSource()
+        delegatedFallback = ds
+        transferInitializing(dataSpec)
+        return try {
+            val length = ds.open(dataSpec)
+            val resolvedSpec = ds.uri?.let { dataSpec.buildUpon().setUri(it).build() } ?: dataSpec
+            transferStarted(resolvedSpec)
+            length
+        } catch (t: Throwable) {
+            runCatching { ds.close() }
+            delegatedFallback = null
+            throw t
+        }
+    }
+
+    private fun refillWindow() {
+        if (closed.get() || MultiConnectionHostLedger.isRateLimitCoolingDown()) return
+        val hosts = activeCandidates.mapNotNull { CdnUrlRewriter.extractHost(it) }
+        val estSpeed = MultiConnectionHostLedger.estimatedAggregateBytesPerSec(hosts)
+        while (inFlightChunks.size < MultiConnectionPlanner.MAX_IN_FLIGHT_CHUNKS && nextScheduleOffset < requestEndOffsetExclusive) {
+            val remaining = requestEndOffsetExclusive - nextScheduleOffset
+            val size = min(remaining, MultiConnectionPlanner.nextChunkSizeBytes(isFirstChunk = false, estimatedBytesPerSec = estSpeed))
+            if (size <= 0L) break
+            scheduleChunk(startOffset = nextScheduleOffset, chunkSize = size, preferFirst = false)
+            nextScheduleOffset += size
+        }
+    }
+
+    private fun scheduleChunk(
+        startOffset: Long,
+        chunkSize: Long,
+        preferFirst: Boolean,
+    ): ChunkTask {
+        val task = ChunkTask(startOffset = startOffset, expectedLength = chunkSize)
+        inFlightChunks.addLast(task)
+        task.future =
+            sharedExecutor.submit {
+                executeChunkWithRetries(task = task, preferFirst = preferFirst)
+            }
+        return task
+    }
+
+    private fun executeChunkWithRetries(
+        task: ChunkTask,
+        preferFirst: Boolean,
+    ) {
+        val triedIndices = HashSet<Int>()
+        var lastError: IOException? = null
+        val maxAttempts = min(MAX_CHUNK_RETRIES, activeCandidates.size.coerceAtLeast(1) + 1)
+
+        try {
+            for (attempt in 0 until maxAttempts) {
+                if (closed.get() || Thread.currentThread().isInterrupted) {
+                    task.error = InterruptedIOException("Chunk cancelled")
+                    return
+                }
+                val idx =
+                    MultiConnectionHostLedger.pickCandidateIndex(
+                        candidates = activeCandidates,
+                        excludeIndices = triedIndices,
+                        preferFirstForHead = preferFirst && attempt == 0,
+                    ).takeIf { it >= 0 } ?: 0
+                triedIndices.add(idx)
+
+                val url = activeCandidates[idx]
+                val host = CdnUrlRewriter.extractHost(url).orEmpty()
+                val endInclusive = task.startOffset + task.expectedLength - 1L
+                val request =
+                    Request.Builder()
+                        .url(url)
+                        .get()
+                        .header("Range", "bytes=${task.startOffset}-$endInclusive")
+                        .build()
+
+                val call = http11Client.newCall(request)
+                task.activeCall = call
+                val startedNs = System.nanoTime()
+                try {
+                    call.execute().use { response ->
+                        task.httpCode = response.code
+                        if (response.code == 412 || response.code == 429) {
+                            task.rateLimited = true
+                            task.error = IOException("HTTP ${response.code} from $host")
+                            return
+                        }
+                        if (response.code == 200) {
+                            task.rangeIgnored = true
+                            task.error = IOException("Server ignored Range header (HTTP 200)")
+                            return
+                        }
+                        if (response.code != 206) {
+                            MultiConnectionHostLedger.recordFailure(host)
+                            lastError = IOException("Unexpected HTTP ${response.code} from $host")
+                            return@use
+                        }
+
+                        val totalLen = MultiConnectionPlanner.parseContentRangeTotalLength(response.header("Content-Range"))
+                        task.totalEntityLength = totalLen
+                        task.responseHeaders = response.headers.toMultimap()
+                        task.resolvedUri = Uri.parse(url)
+                        task.headerLatch.countDown()
+
+                        val body = response.body ?: throw IOException("Empty response body from $host")
+                        val out = ByteArrayOutputStream(task.expectedLength.toInt().coerceIn(4096, 1024 * 1024))
+                        val buf = ByteArray(16 * 1024)
+                        body.byteStream().use { input ->
+                            while (true) {
+                                if (closed.get() || Thread.currentThread().isInterrupted) {
+                                    throw InterruptedIOException("Chunk download aborted")
+                                }
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                            }
+                        }
+
+                        val received = out.size().toLong()
+                        val isLegitEof = totalLen != null && (task.startOffset + received >= totalLen)
+                        if (received < task.expectedLength && !isLegitEof) {
+                            MultiConnectionHostLedger.recordFailure(host)
+                            lastError = IOException("Truncated chunk from $host: got=$received expected=${task.expectedLength}")
+                            return@use
+                        }
+
+                        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                        MultiConnectionHostLedger.recordSuccess(host = host, bytes = received, durationMs = elapsedMs)
+                        task.bytes = out.toByteArray()
+                        task.error = null
+                        return
+                    }
+                } catch (e: IOException) {
+                    if (closed.get() || e is InterruptedIOException) {
+                        task.error = e
+                        return
+                    }
+                    MultiConnectionHostLedger.recordFailure(host)
+                    lastError = e
+                } finally {
+                    task.activeCall = null
+                }
+            }
+            task.error = lastError ?: IOException("All multi-connection chunk retries failed")
+        } finally {
+            task.headerLatch.countDown()
+            task.doneLatch.countDown()
+        }
+    }
+
+    private fun closeQuietly() {
+        val wasOpen = openedAccelerated || delegatedFallback != null
+        closed.set(true)
+        currentChunk?.cancel()
+        currentChunk = null
+        currentChunkPos = 0
+        while (inFlightChunks.isNotEmpty()) {
+            inFlightChunks.pollFirst()?.cancel()
+        }
+        delegatedFallback?.let { ds ->
+            runCatching { ds.close() }
+        }
+        delegatedFallback = null
+        openedAccelerated = false
+        openedUri = null
+        openedHeaders = emptyMap()
+        totalRemainingBytes = C.LENGTH_UNSET.toLong()
+        if (wasOpen) {
+            transferEnded()
+        }
+    }
+
+    companion object {
+        private const val TAG = "MultiConnDataSource"
+        private const val MAX_CHUNK_RETRIES = 3
+
+        private val threadSeq = AtomicInteger(1)
+        private val sharedExecutor: ExecutorService =
+            Executors.newFixedThreadPool(
+                8,
+                ThreadFactory { runnable ->
+                    Thread(runnable, "bzbz-mc-${threadSeq.getAndIncrement()}").apply {
+                        isDaemon = true
+                    }
+                },
+            )
+    }
+}

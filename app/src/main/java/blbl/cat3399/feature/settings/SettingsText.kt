@@ -254,6 +254,13 @@ object SettingsText {
     fun superResolutionText(prefValue: String): String =
         blbl.cat3399.feature.player.engine.superres.SuperResolutionMode.fromPrefValue(prefValue).label
 
+    fun autoFrameRateModeText(prefValue: String): String =
+        when (AppPrefs.normalizePlayerAutoFrameRateMode(prefValue)) {
+            AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS -> "无缝匹配"
+            AppPrefs.PLAYER_AUTO_FRAME_RATE_ALWAYS -> "强制匹配"
+            else -> "关"
+        }
+
     fun downKeyOsdFocusTargetText(code: String): String =
         when (code) {
             blbl.cat3399.core.prefs.AppPrefs.PLAYER_DOWN_KEY_OSD_FOCUS_PREV -> "上一个"

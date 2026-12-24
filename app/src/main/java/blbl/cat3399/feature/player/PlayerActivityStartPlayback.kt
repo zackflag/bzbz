@@ -5,6 +5,7 @@ import android.net.Uri
 import android.view.View
 import androidx.lifecycle.lifecycleScope
 import blbl.cat3399.core.api.BiliApi
+import blbl.cat3399.core.api.HighEnergyCurveApi
 import blbl.cat3399.core.api.video.VideoDetail
 import blbl.cat3399.core.api.video.VideoPlayStream
 import blbl.cat3399.core.api.video.VideoPlayerInfo
@@ -145,6 +146,7 @@ private fun PlayerActivity.startPostFirstFrameEnhancements(
     playbackToken: Int,
     bvid: String,
     cid: Long,
+    prefetchedPlayerInfoJob: kotlinx.coroutines.Deferred<VideoPlayerInfo?>? = null,
 ) {
     startupEnhancementJob?.cancel()
     startupEnhancementJob =
@@ -160,12 +162,46 @@ private fun PlayerActivity.startPostFirstFrameEnhancements(
                     }
                 trace?.log("subtitle:skip", "reason=$subtitleSkipReason")
                 loadVideoShotAfterFirstFrame(bvid = bvid, cid = cid, playbackToken = playbackToken)
+                loadChaptersAndHighEnergyAfterFirstFrame(
+                    bvid = bvid,
+                    cid = cid,
+                    playbackToken = playbackToken,
+                    prefetchedPlayerInfoJob = prefetchedPlayerInfoJob,
+                )
                 trace?.log("enhance:done")
             } catch (throwable: Throwable) {
                 if (throwable is CancellationException) throw throwable
                 AppLog.w("Player", "startup enhancement failed bvid=$bvid cid=$cid", throwable)
             }
         }
+}
+
+private suspend fun PlayerActivity.loadChaptersAndHighEnergyAfterFirstFrame(
+    bvid: String,
+    cid: Long,
+    playbackToken: Int,
+    prefetchedPlayerInfoJob: kotlinx.coroutines.Deferred<VideoPlayerInfo?>?,
+) {
+    val playerInfo =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                prefetchedPlayerInfoJob?.await() ?: BiliApi.videoPlayerInfo(bvid = bvid, cid = cid)
+            }.getOrNull()
+        }
+    if (playbackToken == autoResumeToken && currentBvid == bvid && currentCid == cid) {
+        val chapters = playerInfo?.chapters.orEmpty()
+        if (chapters.isNotEmpty()) {
+            val dur = player?.duration?.takeIf { it > 0L } ?: currentViewDurationMs ?: 0L
+            applyVideoChapters(chapters = chapters, durationMs = dur)
+        }
+    }
+
+    if (BiliClient.prefs.playerHighEnergyBarEnabled) {
+        val curve = HighEnergyCurveApi.fetchNormalizedCurve(cid = cid)
+        if (playbackToken == autoResumeToken && currentBvid == bvid && currentCid == cid) {
+            applyHighEnergyCurve(curve)
+        }
+    }
 }
 
 private suspend fun PlayerActivity.loadVideoShotAfterFirstFrame(
@@ -216,6 +252,15 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     subtitleItems = emptyList()
     lastAvailableQns = emptyList()
     lastAvailableAudioIds = emptyList()
+    lastAvailableVideoTracks = emptyList()
+    lastAvailableAudioTracks = emptyList()
+    currentVideoChapters = emptyList()
+    currentHighEnergyCurve = null
+    binding.seekProgress.clearChapters()
+    binding.progressSeekOsd.clearChapters()
+    binding.progressPersistentBottom.clearChapters()
+    binding.seekProgress.clearHighEnergyCurve()
+    binding.progressSeekOsd.clearHighEnergyCurve()
     session = session.copy(actualQn = 0)
     session = session.copy(actualAudioId = 0)
     currentViewDurationMs = null
@@ -582,6 +627,8 @@ internal fun PlayerActivity.startPlayback(
                 )
                 lastAvailableQns = parseDashVideoQnList(playStream)
                 lastAvailableAudioIds = parseDashAudioIdList(playStream, constraints = playbackConstraints)
+                lastAvailableVideoTracks = playStream.dash?.videos.orEmpty()
+                lastAvailableAudioTracks = playStream.dash?.audios.orEmpty()
                 logPlayUrlTrackSummary(source = "start", stream = playStream, constraints = playbackConstraints)
                 if (subtitleSupported && session.subtitleEnabled) {
                     trace?.log("subtitle:await", "reason=start_enabled")
@@ -682,6 +729,7 @@ internal fun PlayerActivity.startPlayback(
                     playbackToken = autoResumeToken,
                     bvid = resolvedBvid,
                     cid = cid,
+                    prefetchedPlayerInfoJob = prefetchedPlayerInfoJob,
                 )
 
                 trace?.log("danmakuMeta:await")
@@ -1104,6 +1152,8 @@ internal fun PlayerActivity.handlePlaybackEnded(engine: BlblPlayerEngine) {
     val now = android.os.SystemClock.uptimeMillis()
     if (now - lastEndedActionAtMs < 350) return
     lastEndedActionAtMs = now
+
+    if (handleSleepTimerOnPlaybackEnded(engine)) return
 
     val mode = resolvedPlaybackMode()
 

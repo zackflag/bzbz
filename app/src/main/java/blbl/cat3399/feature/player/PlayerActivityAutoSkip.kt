@@ -63,7 +63,15 @@ internal fun PlayerActivity.updateProgressUi() {
     val persistentProgressVisible = binding.progressPersistentBottom.visibility == View.VISIBLE
 
     if (!uiScrubbing && (bottomBarVisible || seekOsdVisible)) {
-        val timeText = "${formatHms(pos)} / ${formatHms(duration)}"
+        val chapterSuffix =
+            findActiveChapterTitle(currentVideoChapters, uiPos)
+                ?.let { " · ${it.take(22)}" }
+                .orEmpty()
+        val sleepSuffix =
+            formatSleepTimerBadge()
+                ?.let { " · 定时 $it" }
+                .orEmpty()
+        val timeText = "${formatHms(pos)} / ${formatHms(duration)}$chapterSuffix$sleepSuffix"
         if (bottomBarVisible && binding.tvTime.text?.toString() != timeText) {
             binding.tvTime.text = timeText
         }
@@ -233,7 +241,7 @@ internal fun PlayerActivity.dismissAutoSkipHint() {
 }
 
 internal fun PlayerActivity.maybeUpdateAutoSkipSegmentMarkers(durationMs: Long) {
-    val enabled = BiliClient.prefs.playerAutoSkipSegmentsEnabled
+    val enabled = isAnyAutoSkipFeatureEnabled()
     if (!enabled || durationMs <= 0L || autoSkipSegments.isEmpty()) {
         if (autoSkipMarkersShown) {
             binding.seekProgress.clearSegments()
@@ -258,7 +266,7 @@ internal fun PlayerActivity.maybeUpdateAutoSkipSegmentMarkers(durationMs: Long) 
 }
 
 internal fun PlayerActivity.maybeTickAutoSkipSegments(posMs: Long) {
-    if (!BiliClient.prefs.playerAutoSkipSegmentsEnabled) return
+    if (!isAnyAutoSkipFeatureEnabled()) return
     val exo = player ?: return
     if (!exo.playWhenReady) return
     if (scrubbing) return
@@ -313,13 +321,30 @@ internal fun PlayerActivity.maybeTickAutoSkipSegments(posMs: Long) {
     showAutoSkipHint(candidate)
 }
 
+internal fun isAnyAutoSkipFeatureEnabled(): Boolean {
+    val prefs = BiliClient.prefs
+    return prefs.playerAutoSkipSegmentsEnabled || prefs.playerSkipBangumiOpEdEnabled
+}
+
+internal fun findActiveChapterTitle(
+    chapters: List<blbl.cat3399.core.api.video.VideoChapter>,
+    posMs: Long,
+): String? {
+    if (chapters.isEmpty() || posMs < 0L) return null
+    val match = chapters.lastOrNull { posMs >= it.startMs && posMs < it.endMs }
+        ?: chapters.lastOrNull { posMs >= it.startMs }
+    return match?.title?.trim()?.takeIf { it.isNotBlank() }
+}
+
 internal fun PlayerActivity.maybeStartAutoSkipSegments(
     playStream: VideoPlayStream,
     bvid: String,
     cid: Long,
     playbackToken: Int,
 ) {
-    if (!BiliClient.prefs.playerAutoSkipSegmentsEnabled) return
+    val sbEnabled = BiliClient.prefs.playerAutoSkipSegmentsEnabled
+    val bangumiOpEdEnabled = BiliClient.prefs.playerSkipBangumiOpEdEnabled
+    if (!sbEnabled && !bangumiOpEdEnabled) return
     if (playbackToken != autoSkipToken) return
     if (bvid.isBlank() || cid <= 0L) return
 
@@ -328,6 +353,8 @@ internal fun PlayerActivity.maybeStartAutoSkipSegments(
 
     val clipSegments = extractClipInfoSegmentsFromPlayStream(playStream)
     setAutoSkipSegments(playbackToken, clipSegments)
+
+    if (!sbEnabled) return
 
     autoSkipFetchJob =
         lifecycleScope.launch {
@@ -434,6 +461,8 @@ internal fun PlayerActivity.setAutoSkipSegments(token: Int, segments: List<SkipS
         filterAutoSkipSegments(
             segments = segments,
             selectedCategories = BiliClient.prefs.playerAutoSkipSegmentCategories,
+            skipBangumiOpEdEnabled = BiliClient.prefs.playerSkipBangumiOpEdEnabled,
+            sponsorBlockEnabled = BiliClient.prefs.playerAutoSkipSegmentsEnabled,
         ).sortedBy { it.startMs }
     autoSkipMarkersDirty = true
     trace?.log("skipseg:set", "count=${autoSkipSegments.size}")
@@ -442,9 +471,16 @@ internal fun PlayerActivity.setAutoSkipSegments(token: Int, segments: List<SkipS
 internal fun filterAutoSkipSegments(
     segments: List<SkipSegment>,
     selectedCategories: Collection<String>,
+    skipBangumiOpEdEnabled: Boolean = false,
+    sponsorBlockEnabled: Boolean = true,
 ): List<SkipSegment> {
     val selected = SponsorBlockCategories.normalizeSelectedAutoSkipCategories(selectedCategories).toSet()
     return segments.filter { segment ->
+        if (segment.source == "pgc_clip") {
+            return@filter skipBangumiOpEdEnabled ||
+                (sponsorBlockEnabled && SponsorBlockCategories.normalizeAutoSkipCategory(segment.category) in selected)
+        }
+        if (!sponsorBlockEnabled) return@filter false
         !segment.isAutoSkippable() ||
             SponsorBlockCategories.normalizeAutoSkipCategory(segment.category) in selected
     }

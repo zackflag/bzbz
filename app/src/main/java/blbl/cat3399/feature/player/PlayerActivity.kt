@@ -57,6 +57,7 @@ import blbl.cat3399.core.api.video.VideoAudioKind
 import blbl.cat3399.core.api.video.VideoDetail
 import blbl.cat3399.core.api.video.VideoMediaRequestProfile
 import blbl.cat3399.core.api.video.VideoPlayKind
+import blbl.cat3399.core.api.video.VideoChapter
 import blbl.cat3399.core.api.video.VideoPlayRequest
 import blbl.cat3399.core.api.video.VideoPlayStream
 import blbl.cat3399.core.api.video.VideoSubtitle
@@ -281,6 +282,13 @@ class PlayerActivity : BaseActivity() {
     internal var subtitleLoadJob: Job? = null
     internal var lastAvailableQns: List<Int> = emptyList()
     internal var lastAvailableAudioIds: List<Int> = emptyList()
+    internal var lastAvailableVideoTracks: List<VideoTrack> = emptyList()
+    internal var lastAvailableAudioTracks: List<AudioTrack> = emptyList()
+    internal var currentVideoChapters: List<VideoChapter> = emptyList()
+    internal var currentHighEnergyCurve: FloatArray? = null
+    internal var sleepTimerJob: Job? = null
+    internal var sleepTimerDeadlineElapsedMs: Long = 0L
+    internal var sleepTimerEndOfVideo: Boolean = false
     private var danmakuSegmentSizeMs: Int = DANMAKU_DEFAULT_SEGMENT_MS
     private var danmakuSegmentTotal: Int = 0
     internal var danmakuShield: DanmakuShield? = null
@@ -1044,6 +1052,7 @@ class PlayerActivity : BaseActivity() {
                 debug.videoInputWidth = format.width.takeIf { it > 0 }
                 debug.videoInputHeight = format.height.takeIf { it > 0 }
                 debug.videoInputFps = format.frameRate.takeIf { it > 0f }
+                applyDisplayFrameRateIfNeeded(format.frameRate.takeIf { it > 0f })
                 syncEngineSuperResolution(engine, reprepareIfPlaying = false)
             }
 
@@ -1923,6 +1932,8 @@ class PlayerActivity : BaseActivity() {
         keyScrubEndJob?.cancel()
         videoShotPreviewHideJob?.cancel()
         sponsorSubmitUploadJob?.cancel()
+        cancelSleepTimer()
+        resetDisplayFrameRateIfModified()
         startupEnhancementJob?.cancel()
         startupEnhancementJob = null
         subtitleLoadJob?.cancel()
@@ -3120,6 +3131,8 @@ class PlayerActivity : BaseActivity() {
                     showRiskControlBypassHintIfNeeded(playStream)
                     lastAvailableQns = parseDashVideoQnList(playStream)
                     lastAvailableAudioIds = parseDashAudioIdList(playStream, constraints = playbackConstraints)
+                    lastAvailableVideoTracks = playStream.dash?.videos.orEmpty()
+                    lastAvailableAudioTracks = playStream.dash?.audios.orEmpty()
                     logPlayUrlTrackSummary(source = "reload", stream = playStream, constraints = playbackConstraints)
                     if (engine.kind == PlayerEngineKind.IjkPlayer && playable !is Playable.Dash) {
                         AppToast.showLong(this@PlayerActivity, "IjkPlayer 内核仅支持 DASH（音视频分离）流，请切回 ExoPlayer")

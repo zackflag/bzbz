@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.upstream.ParsingLoadable
 import blbl.cat3399.core.api.video.VideoMediaRequestProfile
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.feature.player.AudioBalanceLevel
 import blbl.cat3399.feature.player.CdnFailoverDataSourceFactory
 import blbl.cat3399.feature.player.CdnFailoverState
@@ -114,7 +115,7 @@ internal class ExoPlayerEngine(
         ExoPlayer.Builder(context, BlblRenderersFactory(context.applicationContext, volumeBalanceProcessor))
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
-            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+            .setVideoChangeFrameRateStrategy(resolveExoFrameRateStrategy())
             .build()
 
     private val listeners: MutableSet<BlblPlayerEngine.Listener> = CopyOnWriteArraySet()
@@ -481,7 +482,7 @@ internal class ExoPlayerEngine(
             is PlaybackSource.Live -> {
                 val url = source.url.trim()
                 val uri = Uri.parse(url)
-                val factory = createCdnFactory(DebugStreamKind.MAIN, urlCandidates = listOf(url))
+                val factory = createCdnFactory(DebugStreamKind.MAIN, urlCandidates = listOf(url), allowMultiConnection = false)
 
                 val isM3u8 = url.substringBefore('?').trim().lowercase(Locale.US).endsWith(".m3u8")
                 if (isM3u8) {
@@ -542,6 +543,7 @@ internal class ExoPlayerEngine(
         kind: DebugStreamKind,
         urlCandidates: List<String>? = null,
         mediaRequestProfile: VideoMediaRequestProfile = VideoMediaRequestProfile.WEB,
+        allowMultiConnection: Boolean = true,
     ): DataSource.Factory {
         val listener =
             object : TransferListener {
@@ -566,16 +568,45 @@ internal class ExoPlayerEngine(
                 VideoMediaRequestProfile.WEB -> okHttpClient
                 VideoMediaRequestProfile.APP -> BiliClient.appCdnOkHttp
             }
-        val upstream = OkHttpDataSource.Factory(client).setTransferListener(listener)
-        val uris =
+        val cleanedUrls =
             urlCandidates
                 .orEmpty()
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
                 .distinct()
-                .map { Uri.parse(it) }
-        if (uris.size <= 1) return upstream
-        return CdnFailoverDataSourceFactory(upstreamFactory = upstream, state = CdnFailoverState(kind = kind, candidates = uris))
+        val uris = cleanedUrls.map { Uri.parse(it) }
+
+        if (!allowMultiConnection) {
+            val upstream = OkHttpDataSource.Factory(client).setTransferListener(listener)
+            if (uris.size <= 1) return upstream
+            return CdnFailoverDataSourceFactory(upstreamFactory = upstream, state = CdnFailoverState(kind = kind, candidates = uris))
+        }
+
+        // Attach TransferListener only on the outer MultiConnectionDataSourceFactory to prevent double-counting.
+        val rawUpstream = OkHttpDataSource.Factory(client)
+        val fallbackFactory: DataSource.Factory =
+            if (uris.size <= 1) {
+                rawUpstream
+            } else {
+                CdnFailoverDataSourceFactory(upstreamFactory = rawUpstream, state = CdnFailoverState(kind = kind, candidates = uris))
+            }
+        return MultiConnectionDataSourceFactory(
+            okHttpClient = client,
+            fallbackFactory = fallbackFactory,
+            candidates = cleanedUrls,
+            enabledProvider = { runCatching { BiliClient.prefs.playerMultiConnectionEnabled }.getOrDefault(false) },
+            transferListener = listener,
+        )
+    }
+
+    private fun resolveExoFrameRateStrategy(): Int {
+        val mode = runCatching { BiliClient.prefs.playerAutoFrameRateMode }.getOrDefault(AppPrefs.PLAYER_AUTO_FRAME_RATE_OFF)
+        return when (mode) {
+            AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS,
+            AppPrefs.PLAYER_AUTO_FRAME_RATE_ALWAYS,
+            -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+            else -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        }
     }
 
     private fun buildMerged(

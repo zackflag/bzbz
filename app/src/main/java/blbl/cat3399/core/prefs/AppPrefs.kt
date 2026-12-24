@@ -428,6 +428,22 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_DISABLE_PCDN_MCDN, false)
         set(value) = prefs.edit().putBoolean(KEY_DISABLE_PCDN_MCDN, value).apply()
 
+    var playerMultiConnectionEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PLAYER_MULTI_CONNECTION_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_PLAYER_MULTI_CONNECTION_ENABLED, value).apply()
+
+    var playerHighEnergyBarEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PLAYER_HIGH_ENERGY_BAR_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_PLAYER_HIGH_ENERGY_BAR_ENABLED, value).apply()
+
+    var playerSkipBangumiOpEdEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PLAYER_SKIP_BANGUMI_OP_ED_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_PLAYER_SKIP_BANGUMI_OP_ED_ENABLED, value).apply()
+
+    var playerAutoFrameRateMode: String
+        get() = normalizePlayerAutoFrameRateMode(prefs.getString(KEY_PLAYER_AUTO_FRAME_RATE_MODE, PLAYER_AUTO_FRAME_RATE_OFF))
+        set(value) = prefs.edit().putString(KEY_PLAYER_AUTO_FRAME_RATE_MODE, normalizePlayerAutoFrameRateMode(value)).apply()
+
     /**
      * When enabled, try to rewrite live m3u8 urls to remove Bilibili's transcoding suffix
      * (e.g. `_2500`, `_bluray`) in order to fetch the origin stream and get higher bitrate.
@@ -1145,6 +1161,10 @@ class AppPrefs(context: Context) {
         private const val KEY_PLAYER_CDN_PREFERENCE = "player_cdn_preference"
         private const val KEY_VIDEO_CDN_NODE = "video_cdn_node"
         private const val KEY_DISABLE_PCDN_MCDN = "disable_pcdn_mcdn"
+        private const val KEY_PLAYER_MULTI_CONNECTION_ENABLED = "player_multi_connection_enabled"
+        private const val KEY_PLAYER_HIGH_ENERGY_BAR_ENABLED = "player_high_energy_bar_enabled"
+        private const val KEY_PLAYER_SKIP_BANGUMI_OP_ED_ENABLED = "player_skip_bangumi_op_ed_enabled"
+        private const val KEY_PLAYER_AUTO_FRAME_RATE_MODE = "player_auto_frame_rate_mode"
         private const val KEY_LIVE_HIGH_BITRATE_ENABLED = "live_high_bitrate_enabled"
         private const val KEY_SUBTITLE_LANG = "subtitle_lang"
         private const val KEY_SUBTITLE_ENABLED_DEFAULT = "subtitle_enabled_default"
@@ -1315,6 +1335,18 @@ class AppPrefs(context: Context) {
         const val PLAYER_SUPER_RESOLUTION_DISABLE = "disable"
         const val PLAYER_SUPER_RESOLUTION_EFFICIENCY = "efficiency"
         const val PLAYER_SUPER_RESOLUTION_QUALITY = "quality"
+
+        const val PLAYER_AUTO_FRAME_RATE_OFF = "off"
+        const val PLAYER_AUTO_FRAME_RATE_SEAMLESS = "seamless"
+        const val PLAYER_AUTO_FRAME_RATE_ALWAYS = "always"
+
+        fun normalizePlayerAutoFrameRateMode(value: String?): String {
+            return when (value?.trim()?.lowercase()) {
+                PLAYER_AUTO_FRAME_RATE_SEAMLESS -> PLAYER_AUTO_FRAME_RATE_SEAMLESS
+                PLAYER_AUTO_FRAME_RATE_ALWAYS -> PLAYER_AUTO_FRAME_RATE_ALWAYS
+                else -> PLAYER_AUTO_FRAME_RATE_OFF
+            }
+        }
 
         fun normalizePlayerSuperResolution(value: String?): String {
             return when (value?.trim()?.lowercase()) {

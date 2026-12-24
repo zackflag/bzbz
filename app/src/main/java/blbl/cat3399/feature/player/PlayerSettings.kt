@@ -40,6 +40,8 @@ internal object PlayerSettingKeys {
     const val PLAYBACK_SPEED = "playback_speed"
     const val AUDIO_BALANCE = "audio_balance"
     const val SUPER_RESOLUTION = "super_resolution"
+    const val CHAPTERS = "chapters"
+    const val SLEEP_TIMER = "sleep_timer"
     const val PLAYBACK_MODE = "playback_mode"
     const val SUBTITLE_MENU = "subtitle_menu"
     const val SUBTITLE_ENABLED = "subtitle_enabled"
@@ -340,6 +342,8 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
         PlayerSettingKeys.PLAYBACK_SPEED -> showSpeedDialog()
         PlayerSettingKeys.AUDIO_BALANCE -> showAudioBalanceDialog()
         PlayerSettingKeys.SUPER_RESOLUTION -> showSuperResolutionDialog()
+        PlayerSettingKeys.CHAPTERS -> showChaptersDialog()
+        PlayerSettingKeys.SLEEP_TIMER -> showSleepTimerDialog()
         PlayerSettingKeys.PLAYBACK_MODE -> showPlaybackModeDialog()
         PlayerSettingKeys.SUBTITLE_MENU -> showSubtitleSettingsMenu()
         PlayerSettingKeys.SUBTITLE_ENABLED -> {
@@ -528,6 +532,10 @@ private fun PlayerActivity.buildRootSettingsItems(
         settingItem(PlayerSettingKeys.DANMAKU_MENU, "弹幕设置", ">"),
         settingItem(PlayerSettingKeys.AUDIO_BALANCE, "音量均衡", session.audioBalanceLevel.label),
         settingItem(PlayerSettingKeys.SUPER_RESOLUTION, "超分辨率", superResolutionSubtitle()),
+        currentVideoChapters.takeIf { it.isNotEmpty() }?.let {
+            settingItem(PlayerSettingKeys.CHAPTERS, "章节分段", "${it.size} 段")
+        },
+        settingItem(PlayerSettingKeys.SLEEP_TIMER, "定时关闭", sleepTimerSubtitle()),
         settingItem(
             PlayerSettingKeys.PERSISTENT_BOTTOM_PROGRESS,
             "底部常驻进度条",
@@ -812,6 +820,7 @@ internal fun PlayerActivity.showResolutionDialog() {
     // Keep the full list so user can force-pick even if the server later falls back.
     val docQns = PlaybackSettingChoices.resolutionQns
     val available = lastAvailableQns.toSet()
+    val tracks = lastAvailableVideoTracks
     val currentQn = selectedResolutionQn()
     val currentIndex = docQns.indexOfFirst { it == currentQn }.takeIf { it >= 0 } ?: 0
     showSettingsChoiceDialog(
@@ -819,8 +828,13 @@ internal fun PlayerActivity.showResolutionDialog() {
         options = docQns,
         checkedIndex = currentIndex,
         label = { qn ->
-            val text = qnLabel(qn)
-            if (available.contains(qn)) "${text}（可用）" else text
+            PlayerTrackBadgeFormatter.formatVideoQualityLabel(
+                qn = qn,
+                baseLabel = qnLabel(qn),
+                tracks = tracks,
+                availableQns = available,
+                preferCodec = session.preferCodec,
+            )
         },
     ) { qn -> applyResolutionSetting(qn) }
 }
@@ -828,6 +842,7 @@ internal fun PlayerActivity.showResolutionDialog() {
 internal fun PlayerActivity.showAudioDialog() {
     val docIds = PlaybackSettingChoices.audioTrackIds
     val available = lastAvailableAudioIds.toSet()
+    val tracks = lastAvailableAudioTracks
     val currentId = selectedAudioTrackId()
     val currentIndex = docIds.indexOfFirst { it == currentId }.takeIf { it >= 0 } ?: 0
 
@@ -836,8 +851,12 @@ internal fun PlayerActivity.showAudioDialog() {
         options = docIds,
         checkedIndex = currentIndex,
         label = { id ->
-            val text = audioLabel(id)
-            if (available.contains(id)) "${text}（可用）" else text
+            PlayerTrackBadgeFormatter.formatAudioTrackLabel(
+                audioId = id,
+                baseLabel = audioLabel(id),
+                tracks = tracks,
+                availableIds = available,
+            )
         },
     ) { id -> applyAudioTrackSetting(id) }
 }

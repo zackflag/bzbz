@@ -3,6 +3,7 @@ package blbl.cat3399.feature.player
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.util.AttributeSet
@@ -31,10 +32,35 @@ class SegmentedSeekBar : AppCompatSeekBar {
         }
 
     private val poiMarkerHalfWidthPx = (context.resources.displayMetrics.density * 1.5f).coerceAtLeast(1f)
+    private val chapterTickHalfWidthPx = (context.resources.displayMetrics.density * 0.9f).coerceAtLeast(1f)
+    private val highEnergyMaxHeightPx = context.resources.displayMetrics.density * 18f
+
+    private val chapterTickPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xE6FFFFFF.toInt()
+        }
+
+    private val highEnergyFillPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x44FFFFFF
+        }
+
+    private val highEnergyStrokePaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (context.resources.displayMetrics.density * 1.1f).coerceAtLeast(1f)
+            color = 0x99FFFFFF.toInt()
+        }
 
     private var segments: List<SegmentMark> = emptyList()
+    private var chapterFractions: List<Float> = emptyList()
+    private var highEnergyCurve: FloatArray? = null
 
     private val tmpRect = RectF()
+    private val highEnergyFillPath = Path()
+    private val highEnergyStrokePath = Path()
 
     private var trackHeightPx: Int = 0
 
@@ -59,6 +85,28 @@ class SegmentedSeekBar : AppCompatSeekBar {
 
     fun clearSegments() {
         setSegments(emptyList())
+    }
+
+    fun setChapterFractions(fractions: List<Float>) {
+        chapterFractions = fractions
+        invalidate()
+    }
+
+    fun clearChapters() {
+        if (chapterFractions.isEmpty()) return
+        chapterFractions = emptyList()
+        invalidate()
+    }
+
+    fun setHighEnergyCurve(curve: FloatArray?) {
+        highEnergyCurve = curve
+        invalidate()
+    }
+
+    fun clearHighEnergyCurve() {
+        if (highEnergyCurve == null) return
+        highEnergyCurve = null
+        invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -104,22 +152,54 @@ class SegmentedSeekBar : AppCompatSeekBar {
     }
 
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (segments.isEmpty()) return
+        val curve = highEnergyCurve
+        val bounds = progressDrawable?.bounds
+        val leftBase = max(paddingLeft, thumbOffset).toFloat()
+        val rightBase = (width.toFloat() - max(paddingRight, thumbOffset).toFloat())
+        val range = rightBase - leftBase
 
-        val bounds = progressDrawable?.bounds ?: return
+        if (curve != null && bounds != null && range > 1f) {
+            drawHighEnergyCurve(
+                canvas = canvas,
+                curve = curve,
+                baselineY = bounds.top.toFloat(),
+                topLimitY = paddingTop.toFloat(),
+                leftBase = leftBase,
+                rightBase = rightBase,
+                range = range,
+                maxHeightPx = highEnergyMaxHeightPx,
+                fillPath = highEnergyFillPath,
+                strokePath = highEnergyStrokePath,
+                fillPaint = highEnergyFillPaint,
+                strokePaint = highEnergyStrokePaint,
+                isRtl = layoutDirection == View.LAYOUT_DIRECTION_RTL,
+            )
+        }
+
+        super.onDraw(canvas)
+        if (bounds == null || range <= 1f) return
         val top = bounds.top.toFloat()
         val bottom = bounds.bottom.toFloat()
 
-        val leftInset = max(paddingLeft, thumbOffset).toFloat()
-        val rightInset = max(paddingRight, thumbOffset).toFloat()
-        val leftBase = leftInset
-        val rightBase = (width.toFloat() - rightInset)
-        val range = rightBase - leftBase
-        if (range <= 1f) return
-
-        drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = false)
-        drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = true)
+        if (segments.isNotEmpty()) {
+            drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = false)
+            drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = true)
+        }
+        if (chapterFractions.isNotEmpty()) {
+            drawChapterTicks(
+                canvas = canvas,
+                fractions = chapterFractions,
+                top = top,
+                bottom = bottom,
+                leftBase = leftBase,
+                rightBase = rightBase,
+                range = range,
+                halfWidthPx = chapterTickHalfWidthPx,
+                tmpRect = tmpRect,
+                paint = chapterTickPaint,
+                isRtl = layoutDirection == View.LAYOUT_DIRECTION_RTL,
+            )
+        }
     }
 
     private fun drawSegments(
@@ -181,10 +261,35 @@ class SegmentedProgressBar : ProgressBar {
         }
 
     private val poiMarkerHalfWidthPx = (context.resources.displayMetrics.density * 1.5f).coerceAtLeast(1f)
+    private val chapterTickHalfWidthPx = (context.resources.displayMetrics.density * 0.9f).coerceAtLeast(1f)
+    private val highEnergyMaxHeightPx = context.resources.displayMetrics.density * 18f
+
+    private val chapterTickPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xE6FFFFFF.toInt()
+        }
+
+    private val highEnergyFillPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x44FFFFFF
+        }
+
+    private val highEnergyStrokePaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (context.resources.displayMetrics.density * 1.1f).coerceAtLeast(1f)
+            color = 0x99FFFFFF.toInt()
+        }
 
     private var segments: List<SegmentMark> = emptyList()
+    private var chapterFractions: List<Float> = emptyList()
+    private var highEnergyCurve: FloatArray? = null
 
     private val tmpRect = RectF()
+    private val highEnergyFillPath = Path()
+    private val highEnergyStrokePath = Path()
 
     private var trackHeightPx: Int = 0
     private var trackVerticalOffsetPx: Int = 0
@@ -238,6 +343,28 @@ class SegmentedProgressBar : ProgressBar {
 
     fun clearSegments() {
         setSegments(emptyList())
+    }
+
+    fun setChapterFractions(fractions: List<Float>) {
+        chapterFractions = fractions
+        invalidate()
+    }
+
+    fun clearChapters() {
+        if (chapterFractions.isEmpty()) return
+        chapterFractions = emptyList()
+        invalidate()
+    }
+
+    fun setHighEnergyCurve(curve: FloatArray?) {
+        highEnergyCurve = curve
+        invalidate()
+    }
+
+    fun clearHighEnergyCurve() {
+        if (highEnergyCurve == null) return
+        highEnergyCurve = null
+        invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -294,9 +421,34 @@ class SegmentedProgressBar : ProgressBar {
     }
 
     override fun onDraw(canvas: Canvas) {
+        val curve = highEnergyCurve
+        val bounds = progressDrawable?.bounds
+        if (curve != null && bounds != null) {
+            val leftBase = bounds.left.toFloat()
+            val rightBase = bounds.right.toFloat()
+            val range = rightBase - leftBase
+            if (range > 1f) {
+                drawHighEnergyCurve(
+                    canvas = canvas,
+                    curve = curve,
+                    baselineY = bounds.top.toFloat(),
+                    topLimitY = paddingTop.toFloat(),
+                    leftBase = leftBase,
+                    rightBase = rightBase,
+                    range = range,
+                    maxHeightPx = highEnergyMaxHeightPx,
+                    fillPath = highEnergyFillPath,
+                    strokePath = highEnergyStrokePath,
+                    fillPaint = highEnergyFillPaint,
+                    strokePaint = highEnergyStrokePaint,
+                    isRtl = layoutDirection == View.LAYOUT_DIRECTION_RTL,
+                )
+            }
+        }
+
         super.onDraw(canvas)
 
-        val bounds = progressDrawable?.bounds ?: return
+        if (bounds == null) return
         val top = bounds.top.toFloat()
         val bottom = bounds.bottom.toFloat()
 
@@ -306,6 +458,21 @@ class SegmentedProgressBar : ProgressBar {
         if (range > 1f && segments.isNotEmpty()) {
             drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = false)
             drawSegments(canvas = canvas, top = top, bottom = bottom, leftBase = leftBase, rightBase = rightBase, range = range, poiOnly = true)
+        }
+        if (range > 1f && chapterFractions.isNotEmpty()) {
+            drawChapterTicks(
+                canvas = canvas,
+                fractions = chapterFractions,
+                top = top,
+                bottom = bottom,
+                leftBase = leftBase,
+                rightBase = rightBase,
+                range = range,
+                halfWidthPx = chapterTickHalfWidthPx,
+                tmpRect = tmpRect,
+                paint = chapterTickPaint,
+                isRtl = layoutDirection == View.LAYOUT_DIRECTION_RTL,
+            )
         }
         drawThumb(canvas)
     }
@@ -387,4 +554,83 @@ class SegmentedProgressBar : ProgressBar {
         thumb.setBounds(left, top, left + drawableWidth, top + drawableHeight)
         thumb.draw(canvas)
     }
+}
+
+private fun drawChapterTicks(
+    canvas: Canvas,
+    fractions: List<Float>,
+    top: Float,
+    bottom: Float,
+    leftBase: Float,
+    rightBase: Float,
+    range: Float,
+    halfWidthPx: Float,
+    tmpRect: RectF,
+    paint: Paint,
+    isRtl: Boolean,
+) {
+    for (raw in fractions) {
+        val f = raw.coerceIn(0f, 1f)
+        if (f <= 0.002f || f >= 0.998f) continue
+        val center = if (isRtl) rightBase - range * f else leftBase + range * f
+        val l = (center - halfWidthPx).coerceIn(leftBase, rightBase)
+        val r = (center + halfWidthPx).coerceIn(l + 1f, rightBase)
+        tmpRect.set(l, top, r, bottom)
+        canvas.drawRect(tmpRect, paint)
+    }
+}
+
+private fun drawHighEnergyCurve(
+    canvas: Canvas,
+    curve: FloatArray,
+    baselineY: Float,
+    topLimitY: Float,
+    leftBase: Float,
+    rightBase: Float,
+    range: Float,
+    maxHeightPx: Float,
+    fillPath: Path,
+    strokePath: Path,
+    fillPaint: Paint,
+    strokePaint: Paint,
+    isRtl: Boolean,
+) {
+    if (curve.size < 2) return
+    val availableAbove = (baselineY - topLimitY).coerceAtLeast(0f)
+    val curveHeight = availableAbove.coerceAtMost(maxHeightPx)
+    if (curveHeight < 3f) return
+
+    fillPath.reset()
+    strokePath.reset()
+    val count = curve.size
+    val denom = (count - 1).toFloat()
+
+    for (i in 0 until count) {
+        val frac = i.toFloat() / denom
+        val x = if (isRtl) rightBase - range * frac else leftBase + range * frac
+        val y = baselineY - curve[i].coerceIn(0f, 1f) * curveHeight
+        if (i == 0) {
+            fillPath.moveTo(x, baselineY)
+            fillPath.lineTo(x, y)
+            strokePath.moveTo(x, y)
+        } else {
+            val prevFrac = (i - 1).toFloat() / denom
+            val prevX = if (isRtl) rightBase - range * prevFrac else leftBase + range * prevFrac
+            val prevY = baselineY - curve[i - 1].coerceIn(0f, 1f) * curveHeight
+            val midX = (prevX + x) * 0.5f
+            val midY = (prevY + y) * 0.5f
+            fillPath.quadTo(prevX, prevY, midX, midY)
+            strokePath.quadTo(prevX, prevY, midX, midY)
+            if (i == count - 1) {
+                fillPath.lineTo(x, y)
+                strokePath.lineTo(x, y)
+            }
+        }
+    }
+    val endX = if (isRtl) leftBase else rightBase
+    fillPath.lineTo(endX, baselineY)
+    fillPath.close()
+
+    canvas.drawPath(fillPath, fillPaint)
+    canvas.drawPath(strokePath, strokePaint)
 }

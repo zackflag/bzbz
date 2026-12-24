@@ -29,3 +29,4 @@ out/
 __pycache__/
 *.pyc
 server/update-server/data/
+*.hprof

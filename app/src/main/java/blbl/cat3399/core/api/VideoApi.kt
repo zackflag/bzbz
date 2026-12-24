@@ -150,6 +150,29 @@ internal object VideoApi {
         }
     }
 
+    suspend fun toViewClearWatched() {
+        val csrf = BiliClient.cookies.getCookieValue("bili_jct").orEmpty().trim()
+        if (csrf.isBlank()) throw BiliApiException(apiCode = -111, apiMessage = "missing_csrf")
+
+        val url = "https://api.bilibili.com/x/v2/history/toview/del"
+        val json =
+            BiliClient.postFormJson(
+                url,
+                form =
+                    mapOf(
+                        "viewed" to "true",
+                        "csrf" to csrf,
+                    ),
+                headers = BiliApi.piliWebHeaders(targetUrl = url, includeCookie = true),
+                noCookies = true,
+            )
+        val code = json.optInt("code", 0)
+        if (code != 0) {
+            val msg = json.optString("message", json.optString("msg", ""))
+            throw BiliApiException(apiCode = code, apiMessage = msg)
+        }
+    }
+
     suspend fun historyDelete(kid: String) {
         val safeKid = kid.trim().takeIf { it.isNotBlank() } ?: throw BiliApiException(apiCode = -400, apiMessage = "missing_history_kid")
         val csrf = BiliClient.cookies.getCookieValue("bili_jct").orEmpty().trim()

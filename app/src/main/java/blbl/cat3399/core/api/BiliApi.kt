@@ -586,6 +586,8 @@ object BiliApi {
 
     suspend fun toViewDelete(aid: Long) = VideoApi.toViewDelete(aid = aid)
 
+    suspend fun toViewClearWatched() = VideoApi.toViewClearWatched()
+
     suspend fun historyDelete(kid: String) = VideoApi.historyDelete(kid = kid)
 
     suspend fun videoFeedbackDislike(card: VideoCard) = VideoApi.feedbackDislike(card = card)

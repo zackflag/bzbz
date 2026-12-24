@@ -1205,6 +1205,40 @@ class SettingsInteractionHandler(
                 showCdnSpeedTestDialog(entry.id)
             }
 
+            SettingId.PlayerMultiConnectionEnabled -> {
+                prefs.playerMultiConnectionEnabled = !prefs.playerMultiConnectionEnabled
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.PlayerAutoFrameRateMode -> {
+                val options =
+                    listOf(
+                        AppPrefs.PLAYER_AUTO_FRAME_RATE_OFF to "关",
+                        AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS to "无缝匹配（推荐，不黑屏闪烁）",
+                        AppPrefs.PLAYER_AUTO_FRAME_RATE_ALWAYS to "强制匹配（切换刷新率，可能短暂黑屏）",
+                    )
+                val checked = options.indexOfFirst { it.first == prefs.playerAutoFrameRateMode }.coerceAtLeast(0)
+                showChoiceDialog(
+                    title = "帧率自适应（AFR）",
+                    items = options.map { it.second },
+                    checkedIndex = checked,
+                ) { selected ->
+                    val key = options.firstOrNull { it.second == selected }?.first ?: AppPrefs.PLAYER_AUTO_FRAME_RATE_OFF
+                    prefs.playerAutoFrameRateMode = key
+                    renderer.refreshSection(entry.id)
+                }
+            }
+
+            SettingId.PlayerHighEnergyBarEnabled -> {
+                prefs.playerHighEnergyBarEnabled = !prefs.playerHighEnergyBarEnabled
+                renderer.refreshSection(entry.id)
+            }
+
+            SettingId.PlayerSkipBangumiOpEdEnabled -> {
+                prefs.playerSkipBangumiOpEdEnabled = !prefs.playerSkipBangumiOpEdEnabled
+                renderer.refreshSection(entry.id)
+            }
+
             SettingId.PlayerCdnPreference -> {
                 val options =
                     listOf(

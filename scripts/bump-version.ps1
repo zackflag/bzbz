@@ -19,19 +19,20 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $propsPath = Join-Path $repoRoot "gradle.properties"
 $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $propsLines = Get-Content -Path $propsPath -Encoding UTF8 | ForEach-Object {
     if ($_ -match '^versionCode=') { "versionCode=$code" }
     elseif ($_ -match '^versionName=') { "versionName=$clean" }
     else { $_ }
 }
-Set-Content -Path $propsPath -Value $propsLines -Encoding UTF8
+[System.IO.File]::WriteAllText($propsPath, ($propsLines -join "`r`n") + "`r`n", $utf8NoBom)
 
 $changelog = Get-Content -Path $changelogPath -Raw -Encoding UTF8
-if ($changelog -notmatch "(?m)^## $([regex]::Escape($clean))\s*$") {
+if ($changelog -notmatch "(?m)^## $([regex]::Escape($clean))(?:\s|\(|$)") {
     $today = Get-Date -Format "yyyy-MM-dd"
     $header = "# CHANGELOG`r`n`r`n## $clean ($today)`r`n`r`n1. TODO: 填写本版本更新说明`r`n`r`n"
     $updated = $changelog -replace '^# CHANGELOG\s*\r?\n\s*\r?\n', $header
-    Set-Content -Path $changelogPath -Value $updated -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($changelogPath, $updated, $utf8NoBom)
 }
 
 Write-Output "Updated versionName=$clean, versionCode=$code in gradle.properties and CHANGELOG.md"
