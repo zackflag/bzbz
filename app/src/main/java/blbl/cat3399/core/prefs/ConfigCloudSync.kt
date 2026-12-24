@@ -5,21 +5,39 @@ import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.CookieStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CookieJar
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 object ConfigCloudSync {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    // Isolated client with NO Bilibili Origin/Referer headers and NO shared Bilibili CookieJar.
+    private val isolatedOkHttp: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        OkHttpClient.Builder()
+            .cookieJar(CookieJar.NO_COOKIES)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     data class SyncResult(
         val bytes: Int,
         val endpointLabel: String,
         val includedCredentials: Boolean,
+    )
+
+    data class DownloadedBackup(
+        val parsed: AppConfigBackup.ParsedBackup,
+        val endpointLabel: String,
     )
 
     internal fun buildSelfHostedUrl(
@@ -39,21 +57,28 @@ object ConfigCloudSync {
         profile: String,
     ): String {
         val trimmed = webDavBaseUrl.trim()
-        if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
-            throw IllegalArgumentException("请输入有效的 WebDAV 地址（http:// 或 https://）")
-        }
-        if (trimmed.endsWith(".json", ignoreCase = true)) {
-            return trimmed
+        val parsed =
+            trimmed.toHttpUrlOrNull()
+                ?.takeIf { it.scheme.equals("http", ignoreCase = true) || it.scheme.equals("https", ignoreCase = true) }
+                ?: throw IllegalArgumentException("请输入有效的 WebDAV 地址（http:// 或 https://）")
+        val lastSeg = parsed.pathSegments.lastOrNull().orEmpty()
+        if (lastSeg.endsWith(".json", ignoreCase = true)) {
+            return parsed.toString()
         }
         val safeProfile = AppPrefs.normalizeCloudSyncProfile(profile)
-        return "${trimmed.trimEnd('/')}/bzbz-config-$safeProfile.json"
+        val fileName = "bzbz-config-$safeProfile.json"
+        val builder = parsed.newBuilder()
+        if (lastSeg.isEmpty() && parsed.pathSegments.size > 1) {
+            builder.removePathSegment(parsed.pathSegments.lastIndex)
+        }
+        return builder.addPathSegment(fileName).build().toString()
     }
 
     suspend fun uploadCurrentConfig(
         prefs: AppPrefs = BiliClient.prefs,
         cookies: CookieStore = BiliClient.cookies,
         accounts: AccountSessionStore = BiliClient.accounts,
-        okHttpClient: OkHttpClient = BiliClient.apiOkHttp,
+        okHttpClient: OkHttpClient = isolatedOkHttp,
     ): SyncResult =
         withContext(Dispatchers.IO) {
             val exportMode =
@@ -70,10 +95,9 @@ object ConfigCloudSync {
                     mode = exportMode,
                 )
             val payloadBytes = prepared.jsonText.toByteArray(Charsets.UTF_8)
-            val mode = prefs.cloudSyncMode
             val (url, label, reqBuilder) =
                 buildAuthorizedRequest(
-                    mode = mode,
+                    mode = prefs.cloudSyncMode,
                     prefs = prefs,
                 )
 
@@ -102,17 +126,18 @@ object ConfigCloudSync {
             )
         }
 
-    suspend fun downloadAndApplyConfig(
+    /**
+     * Downloads and validates a remote backup (enforcing [AppConfigBackup.read]'s 4 MiB streaming
+     * cap) without applying it yet, so callers can confirm credential overwrite & trigger app reload.
+     */
+    suspend fun downloadBackup(
         prefs: AppPrefs = BiliClient.prefs,
-        cookies: CookieStore = BiliClient.cookies,
-        accounts: AccountSessionStore = BiliClient.accounts,
-        okHttpClient: OkHttpClient = BiliClient.apiOkHttp,
-    ): SyncResult =
+        okHttpClient: OkHttpClient = isolatedOkHttp,
+    ): DownloadedBackup =
         withContext(Dispatchers.IO) {
-            val mode = prefs.cloudSyncMode
             val (url, label, reqBuilder) =
                 buildAuthorizedRequest(
-                    mode = mode,
+                    mode = prefs.cloudSyncMode,
                     prefs = prefs,
                 )
 
@@ -122,7 +147,7 @@ object ConfigCloudSync {
                     .get()
                     .build()
 
-            val rawJson =
+            val parsed =
                 okHttpClient.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         throw IOException(
@@ -133,23 +158,12 @@ object ConfigCloudSync {
                             },
                         )
                     }
-                    resp.body?.string()?.removePrefix("\uFEFF")
-                        ?: throw IOException("云端返回内容为空")
+                    val body = resp.body ?: throw IOException("云端返回内容为空")
+                    body.byteStream().use { input ->
+                        AppConfigBackup.read(input)
+                    }
                 }
-
-            val parsed = AppConfigBackup.parse(rawJson)
-            AppConfigBackup.apply(
-                parsed = parsed,
-                prefs = prefs,
-                cookies = cookies,
-                accounts = accounts,
-            )
-            prefs.cloudSyncLastTimeMs = System.currentTimeMillis()
-            SyncResult(
-                bytes = rawJson.toByteArray(Charsets.UTF_8).size,
-                endpointLabel = label,
-                includedCredentials = parsed.includesCredentials,
-            )
+            DownloadedBackup(parsed = parsed, endpointLabel = label)
         }
 
     private fun buildAuthorizedRequest(
@@ -170,7 +184,10 @@ object ConfigCloudSync {
             val url = buildSelfHostedUrl(prefs.updateServerBaseUrl, prefs.cloudSyncProfile)
             val token = prefs.cloudSyncToken
             if (token.isBlank()) {
-                throw IllegalArgumentException("请先填写自建服务器同步密码/令牌（与管理后台密码一致）")
+                throw IllegalArgumentException("请先填写自建服务器同步令牌/密码（见服务器 sync_token.txt 或后台密码）")
+            }
+            if (token.any { it.code < 0x20 || it.code > 0x7E }) {
+                throw IllegalArgumentException("同步令牌仅支持 ASCII 可打印字符")
             }
             builder.header("X-Sync-Token", token)
             Triple(url, "自建服务器 (${prefs.cloudSyncProfile})", builder)

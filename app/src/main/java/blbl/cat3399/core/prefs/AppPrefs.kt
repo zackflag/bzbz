@@ -1321,6 +1321,18 @@ class AppPrefs(context: Context) {
         private const val KEY_AUTO_UPDATE_IGNORED_VERSION_NAME = "auto_update_ignored_version_name"
         private const val KEY_UPDATE_SERVER_BASE_URL = "update_server_base_url"
 
+        private val LOCAL_CLOUD_SYNC_KEYS: Set<String> =
+            setOf(
+                KEY_CLOUD_SYNC_MODE,
+                KEY_CLOUD_SYNC_PROFILE,
+                KEY_CLOUD_SYNC_TOKEN,
+                KEY_WEBDAV_URL,
+                KEY_WEBDAV_USERNAME,
+                KEY_WEBDAV_PASSWORD,
+                KEY_CLOUD_SYNC_INCLUDE_CREDENTIALS,
+                KEY_CLOUD_SYNC_LAST_TIME_MS,
+            )
+
         private val CREDENTIAL_KEYS: Set<String> =
             setOf(
                 KEY_WEB_REFRESH_TOKEN,
@@ -1330,12 +1342,11 @@ class AppPrefs(context: Context) {
                 KEY_GAIA_VGATE_V_VOUCHER,
                 KEY_GAIA_VGATE_V_VOUCHER_SAVED_AT_MS,
                 KEY_SPONSOR_BLOCK_PRIVATE_USER_ID,
-                KEY_CLOUD_SYNC_TOKEN,
-                KEY_WEBDAV_PASSWORD,
             )
 
         private val CONFIG_EXCLUDED_KEYS: Set<String> =
             CREDENTIAL_KEYS +
+                LOCAL_CLOUD_SYNC_KEYS +
                 setOf(
                     KEY_BUVID_ACTIVATED_MID,
                     KEY_BUVID_ACTIVATED_EPOCH_DAY,
@@ -1346,6 +1357,7 @@ class AppPrefs(context: Context) {
 
         private val DIAGNOSTIC_EXCLUDED_KEYS: Set<String> =
             CREDENTIAL_KEYS +
+                LOCAL_CLOUD_SYNC_KEYS +
                 setOf(
                     KEY_BUVID_ACTIVATED_MID,
                     KEY_BUVID_ACTIVATED_EPOCH_DAY,

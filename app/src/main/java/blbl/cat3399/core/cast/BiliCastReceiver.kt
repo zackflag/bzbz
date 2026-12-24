@@ -3,10 +3,16 @@ package blbl.cat3399.core.cast
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import blbl.cat3399.BlblApp
+import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
+import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.feature.live.LivePlayerActivity
+import blbl.cat3399.feature.my.BangumiDetailActivity
 import blbl.cat3399.feature.player.PlayerActivity
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -21,8 +27,10 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -48,6 +56,11 @@ data class BiliCastPlaybackState(
     val title: String = "",
 )
 
+/**
+ * Bridge exposed by active player activities.
+ * [currentState] MUST be thread-safe (e.g. reading a volatile snapshot) because it is queried
+ * directly from background `"bzbz-cast"` HTTP worker threads without touching ExoPlayer.
+ */
 interface BiliCastPlaybackBridge {
     fun currentState(): BiliCastPlaybackState
     fun onCastPlay()
@@ -57,8 +70,9 @@ interface BiliCastPlaybackBridge {
 }
 
 object BiliCastUriParser {
-    private val BV_REGEX = Regex("\\b(BV[0-9A-Za-z]{10})\\b")
-    private val AV_REGEX = Regex("\\bav(\\d+)\\b", RegexOption.IGNORE_CASE)
+    private val BV_REGEX = Regex("(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])", RegexOption.IGNORE_CASE)
+    // Match explicit Bilibili av URLs only (avoid false-positive "AV1" codec strings in titles/metadata).
+    private val AV_URL_REGEX = Regex("(?:bilibili\\.com/video/|/video/|^|\\s)av(\\d{2,})(?:[/?#\\s]|$)", RegexOption.IGNORE_CASE)
     private val EP_REGEX = Regex("/bangumi/play/ep(\\d+)", RegexOption.IGNORE_CASE)
     private val SS_REGEX = Regex("/bangumi/play/ss(\\d+)", RegexOption.IGNORE_CASE)
     private val LIVE_REGEX = Regex("live\\.bilibili\\.com/(?:h5/)?(\\d+)", RegexOption.IGNORE_CASE)
@@ -70,20 +84,26 @@ object BiliCastUriParser {
         rawUri: String?,
         metadataXml: String? = null,
     ): BiliCastTarget? {
-        val combined =
-            buildString {
-                rawUri?.trim()?.takeIf { it.isNotEmpty() }?.let { append(it) }
-                metadataXml?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                    if (isNotEmpty()) append('\n')
-                    append(unescapeXml(it))
-                }
-            }
-        if (combined.isBlank()) return null
+        val cleanUri = rawUri?.trim().orEmpty()
+        val cleanMeta = metadataXml?.trim()?.takeIf { it.isNotEmpty() }?.let(::unescapeXml).orEmpty()
+        // Prioritize primary URI so metadata descriptions mentioning live rooms or "AV1" never hijack VOD casts.
+        if (cleanUri.isNotEmpty()) {
+            parseSingleSource(cleanUri, allowBareAv = true)?.let { return it }
+        }
+        if (cleanMeta.isNotEmpty()) {
+            parseSingleSource(cleanMeta, allowBareAv = false)?.let { return it }
+        }
+        return null
+    }
 
-        val params = extractFields(combined)
+    private fun parseSingleSource(
+        text: String,
+        allowBareAv: Boolean,
+    ): BiliCastTarget? {
+        val params = extractFields(text)
 
         val liveRoomId =
-            LIVE_REGEX.find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            LIVE_REGEX.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: params["room_id"]?.toLongOrNull()
                 ?: params["roomid"]?.toLongOrNull()
         if (liveRoomId != null && liveRoomId > 0L) {
@@ -91,19 +111,19 @@ object BiliCastUriParser {
         }
 
         val bvid =
-            BV_REGEX.find(combined)?.groupValues?.getOrNull(1)
-                ?: params["bvid"]?.takeIf { BV_REGEX.matches(it) }
+            BV_REGEX.find(text)?.groupValues?.getOrNull(1)?.let { "BV" + it.substring(2) }
+                ?: params["bvid"]?.takeIf { BV_REGEX.matches(it) }?.let { "BV" + it.substring(2) }
         val aid =
-            AV_REGEX.find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            (if (allowBareAv) AV_URL_REGEX.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull() else null)
                 ?: params["aid"]?.toLongOrNull()
                 ?: params["avid"]?.toLongOrNull()
         val cid = params["cid"]?.toLongOrNull()?.takeIf { it > 0L }
         val epId =
-            EP_REGEX.find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            EP_REGEX.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: params["ep_id"]?.toLongOrNull()
                 ?: params["epid"]?.toLongOrNull()
         val seasonId =
-            SS_REGEX.find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            SS_REGEX.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: params["season_id"]?.toLongOrNull()
                 ?: params["seasonid"]?.toLongOrNull()
 
@@ -114,7 +134,7 @@ object BiliCastUriParser {
                 ?: params["t"]?.toDoubleOrNull()?.let { (it * 1000.0).toLong() }
                 ?: params["progress"]?.toLongOrNull()?.let { if (it > 10_000L) it else it * 1000L }
 
-        if (bvid == null && aid == null && epId == null) {
+        if (bvid == null && aid == null && epId == null && seasonId == null) {
             return null
         }
 
@@ -124,7 +144,7 @@ object BiliCastUriParser {
             cid = cid,
             epId = epId?.takeIf { it > 0L },
             seasonId = seasonId?.takeIf { it > 0L },
-            startPositionMs = startPosMs?.takeIf { it > 0L },
+            startPositionMs = startPosMs?.takeIf { it >= 0L },
         )
     }
 
@@ -152,53 +172,59 @@ object BiliCastUriParser {
         for (m in QUERY_PARAM_REGEX.findAll(text)) {
             val k = m.groupValues[1].lowercase(Locale.US)
             val v = runCatching { URLDecoder.decode(m.groupValues[2], "UTF-8") }.getOrDefault(m.groupValues[2])
-            if (v.isNotBlank()) out.putIfAbsent(k, v)
+            if (v.isNotBlank() && !out.containsKey(k)) out[k] = v
         }
         for (m in JSON_STR_REGEX.findAll(text)) {
             val k = m.groupValues[1].lowercase(Locale.US)
             val v = m.groupValues[2].trim()
-            if (v.isNotBlank()) out.putIfAbsent(k, v)
+            if (v.isNotBlank() && !out.containsKey(k)) out[k] = v
         }
         for (m in JSON_NUM_REGEX.findAll(text)) {
             val k = m.groupValues[1].lowercase(Locale.US)
             val v = m.groupValues[2].trim()
-            if (v.isNotBlank()) out.putIfAbsent(k, v)
+            if (v.isNotBlank() && !out.containsKey(k)) out[k] = v
         }
         return out
     }
 
     internal fun unescapeXml(raw: String): String =
-        raw.replace("&amp;", "&")
-            .replace("&lt;", "<")
+        raw.replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
+            .replace("&amp;", "&")
 }
 
 /**
  * Lightweight local-network BiliCast / DLNA UPnP MediaRenderer receiver.
  *
  * Advertises over SSDP (239.255.255.250:1900) and handles UPnP AVTransport + RenderingControl
- * SOAP requests as well as Bilibili Nirvana/Cast metadata + JSON `/bzbz/cast` endpoint.
+ * SOAP requests as well as Bilibili cast URLs and JSON `/bzbz/cast` endpoint.
  */
 object BiliCastReceiver {
     private const val TAG = "BiliCastReceiver"
     private const val SSDP_ADDR = "239.255.255.250"
     private const val SSDP_PORT = 1900
     private const val DEFAULT_HTTP_PORT = 48181
+    private const val MAX_HTTP_BODY_BYTES = 256 * 1024
 
     private val running = AtomicBoolean(false)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { Handler(Looper.getMainLooper()) }
     private var appContext: Context? = null
     @Volatile private var friendlyName: String = "bzbz TV"
-    @Volatile private var udnUuid: String = UUID.nameUUIDFromBytes("bzbz-bilicast-dmr".toByteArray()).toString()
+    @Volatile private var udnUuid: String = UUID.randomUUID().toString()
     @Volatile private var boundPort: Int = 0
+    @Volatile private var cachedLanIp: String? = null
     @Volatile private var activeBridge: BiliCastPlaybackBridge? = null
     @Volatile private var lastCastUri: String = ""
 
-    private var serverSocket: ServerSocket? = null
-    private var multicastSocket: MulticastSocket? = null
-    private var workerPool: ExecutorService? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var multicastSocket: MulticastSocket? = null
+    @Volatile private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile private var workerPool: ExecutorService? = null
+
+    private val SANITIZE_SOAP_ACTION_REGEX = Regex("[^A-Za-z0-9_]")
+    private val VPN_OR_CELLULAR_PREFIXES = listOf("tun", "tap", "ppp", "wg", "rmnet", "ccmni", "pdp", "dummy")
 
     fun registerPlaybackBridge(bridge: BiliCastPlaybackBridge) {
         activeBridge = bridge
@@ -214,40 +240,68 @@ object BiliCastReceiver {
 
     fun statusSummary(): String {
         if (!running.get()) return "已关闭"
-        val ip = detectLanIpv4() ?: "127.0.0.1"
+        val ip = cachedLanIp ?: "127.0.0.1"
         val port = boundPort.takeIf { it > 0 } ?: DEFAULT_HTTP_PORT
         return "运行中 · $ip:$port"
     }
 
-    @Synchronized
-    fun start(
+    fun startAsync(
         context: Context,
         deviceName: String = "bzbz TV",
+        onResult: ((started: Boolean, summary: String) -> Unit)? = null,
     ) {
+        val appCtx = context.applicationContext
+        BlblApp.launchIo {
+            val ok = startBlocking(appCtx, deviceName)
+            val summary = statusSummary()
+            if (onResult != null) {
+                mainHandler.post { onResult(ok, summary) }
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun startBlocking(
+        context: Context,
+        deviceName: String = "bzbz TV",
+    ): Boolean {
         appContext = context.applicationContext
         friendlyName = deviceName.trim().ifBlank { "bzbz TV" }
-        if (running.get()) return
+        val deviceSeed = runCatching { BiliClient.prefs.deviceUuid }.getOrNull().orEmpty().ifBlank { UUID.randomUUID().toString() }
+        udnUuid = UUID.nameUUIDFromBytes("bzbz-bilicast-dmr:$deviceSeed".toByteArray(Charsets.UTF_8)).toString()
+        if (running.get()) return true
 
         val httpSocket =
             runCatching { ServerSocket(DEFAULT_HTTP_PORT) }.getOrNull()
                 ?: runCatching { ServerSocket(0) }.getOrNull()
         if (httpSocket == null) {
             AppLog.w(TAG, "failed to bind HTTP cast port")
-            return
+            return false
         }
         serverSocket = httpSocket
         boundPort = httpSocket.localPort
+        cachedLanIp = detectPreferredLanInterface()?.second?.hostAddress
         running.set(true)
 
+        acquireMulticastLock(context.applicationContext)
+
         val pool =
-            Executors.newCachedThreadPool { r ->
-                Thread(r, "bzbz-cast").apply { isDaemon = true }
+            ThreadPoolExecutor(
+                2,
+                8,
+                30L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(32),
+                { r -> Thread(r, "bzbz-cast").apply { isDaemon = true } },
+            ).apply {
+                allowCoreThreadTimeOut(true)
             }
         workerPool = pool
 
         pool.execute { runHttpLoop(httpSocket) }
         pool.execute { runSsdpLoop() }
-        AppLog.i(TAG, "started name=$friendlyName port=$boundPort ip=${detectLanIpv4().orEmpty()}")
+        AppLog.i(TAG, "started name=$friendlyName port=$boundPort ip=${cachedLanIp.orEmpty()} udn=$udnUuid")
+        return true
     }
 
     @Synchronized
@@ -259,13 +313,34 @@ object BiliCastReceiver {
     fun stop() {
         if (!running.getAndSet(false)) return
         boundPort = 0
+        cachedLanIp = null
         runCatching { serverSocket?.close() }
         serverSocket = null
         runCatching { multicastSocket?.close() }
         multicastSocket = null
+        releaseMulticastLock()
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
         AppLog.i(TAG, "stopped")
+    }
+
+    private fun acquireMulticastLock(context: Context) {
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val lock = wm.createMulticastLock("bzbz-ssdp-lock").apply { setReferenceCounted(false) }
+            lock.acquire()
+            multicastLock = lock
+        }.onFailure { t ->
+            AppLog.w(TAG, "MulticastLock acquire skipped", t)
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        val lock = multicastLock ?: return
+        multicastLock = null
+        runCatching {
+            if (lock.isHeld) lock.release()
+        }
     }
 
     private fun runHttpLoop(socket: ServerSocket) {
@@ -277,13 +352,24 @@ object BiliCastReceiver {
                     if (!running.get()) break
                     continue
                 }
-            workerPool?.execute { handleHttpClient(client) }
+            val accepted =
+                runCatching {
+                    workerPool?.execute { handleHttpClient(client) } != null
+                }.getOrDefault(false)
+            if (!accepted) {
+                runCatching { client.close() }
+            }
         }
     }
 
     private fun handleHttpClient(socket: Socket) {
         socket.use { s ->
             runCatching {
+                val remoteAddr = s.inetAddress
+                if (remoteAddr != null && !isAllowedLanAddress(remoteAddr)) {
+                    writeHttpResponse(s, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden")
+                    return@runCatching
+                }
                 s.soTimeout = 6_000
                 val input = BufferedInputStream(s.getInputStream())
                 val headerBytes = readUntilHeaderEnd(input) ?: return@runCatching
@@ -293,7 +379,7 @@ object BiliCastReceiver {
                 val parts = requestLine.split(' ')
                 if (parts.size < 2) return@runCatching
                 val method = parts[0].uppercase(Locale.US)
-                val path = parts[1].substringBefore('?')
+                val path = normalizeHttpTargetPath(parts[1])
 
                 val headers = LinkedHashMap<String, String>()
                 for (i in 1 until lines.size) {
@@ -304,22 +390,52 @@ object BiliCastReceiver {
                             line.substring(colon + 1).trim()
                     }
                 }
-                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 256 * 1024) ?: 0
+
+                val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
                 val bodyBytes =
-                    if (contentLength > 0) {
-                        val buf = ByteArray(contentLength)
-                        var read = 0
-                        while (read < contentLength) {
-                            val n = input.read(buf, read, contentLength - read)
-                            if (n <= 0) break
-                            read += n
+                    if (isChunked) {
+                        readChunkedBody(input) ?: run {
+                            writeHttpResponse(s, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
+                            return@runCatching
                         }
-                        buf.copyOf(read)
                     } else {
-                        ByteArray(0)
+                        val contentLengthRaw = headers["content-length"]?.toIntOrNull() ?: 0
+                        if (contentLengthRaw > MAX_HTTP_BODY_BYTES) {
+                            writeHttpResponse(s, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
+                            return@runCatching
+                        }
+                        val contentLength = contentLengthRaw.coerceAtLeast(0)
+                        if (contentLength > 0) {
+                            val buf = ByteArray(contentLength)
+                            var read = 0
+                            while (read < contentLength) {
+                                val n = input.read(buf, read, contentLength - read)
+                                if (n <= 0) break
+                                read += n
+                            }
+                            buf.copyOf(read)
+                        } else {
+                            ByteArray(0)
+                        }
                     }
                 val body = String(bodyBytes, Charsets.UTF_8)
                 val soapAction = headers["soapaction"]?.trim('"', ' ').orEmpty()
+
+                if (method == "SUBSCRIBE") {
+                    val sid = "uuid:${UUID.randomUUID()}"
+                    writeHttpResponse(
+                        socket = s,
+                        status = "200 OK",
+                        contentType = "text/plain; charset=utf-8",
+                        body = "",
+                        extraHeaders = mapOf("SID" to sid, "TIMEOUT" to "Second-1800"),
+                    )
+                    return@runCatching
+                }
+                if (method == "UNSUBSCRIBE") {
+                    writeHttpResponse(s, "200 OK", "text/plain; charset=utf-8", "")
+                    return@runCatching
+                }
 
                 val (status, contentType, respBody) =
                     routeHttp(
@@ -329,9 +445,24 @@ object BiliCastReceiver {
                         body = body,
                     )
                 writeHttpResponse(s, status, contentType, respBody)
+            }.onFailure { t ->
+                AppLog.w(TAG, "HTTP cast handler failed", t)
             }
         }
     }
+
+    internal fun normalizeHttpTargetPath(rawTarget: String): String {
+        val noQuery = rawTarget.trim().substringBefore('?')
+        if (noQuery.startsWith("http://", ignoreCase = true) || noQuery.startsWith("https://", ignoreCase = true)) {
+            val schemeEnd = noQuery.indexOf("://")
+            val slash = noQuery.indexOf('/', startIndex = schemeEnd + 3)
+            return if (slash >= 0) noQuery.substring(slash) else "/"
+        }
+        return noQuery.ifEmpty { "/" }
+    }
+
+    private fun isAllowedLanAddress(addr: InetAddress): Boolean =
+        addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
 
     private fun routeHttp(
         method: String,
@@ -374,8 +505,8 @@ object BiliCastReceiver {
         soapAction: String,
         body: String,
     ): Triple<String, String, String> {
-        val action = soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) }
-        val state = activeBridge?.currentState() ?: BiliCastPlaybackState()
+        val action = sanitizeSoapAction(soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) })
+        val state = runCatching { activeBridge?.currentState() }.getOrNull() ?: BiliCastPlaybackState()
         return when (action) {
             "SetAVTransportURI" -> {
                 val uri = extractXmlTag(body, "CurrentURI").orEmpty()
@@ -401,10 +532,13 @@ object BiliCastReceiver {
             }
 
             "Seek" -> {
-                val target = extractXmlTag(body, "Target")
-                val targetMs = BiliCastUriParser.parseSoapHmsToMs(target)
-                if (targetMs != null) {
-                    mainHandler.post { activeBridge?.onCastSeekTo(targetMs) }
+                val unit = extractXmlTag(body, "Unit")?.trim()?.uppercase(Locale.US).orEmpty()
+                if (unit.isEmpty() || unit == "REL_TIME" || unit == "ABS_TIME") {
+                    val target = extractXmlTag(body, "Target")
+                    val targetMs = BiliCastUriParser.parseSoapHmsToMs(target)
+                    if (targetMs != null) {
+                        mainHandler.post { activeBridge?.onCastSeekTo(targetMs) }
+                    }
                 }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", "Seek", ""))
             }
@@ -454,7 +588,7 @@ object BiliCastReceiver {
             }
 
             else ->
-                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", action.ifBlank { "Unknown" }, ""))
+                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", action, ""))
         }
     }
 
@@ -462,7 +596,7 @@ object BiliCastReceiver {
         soapAction: String,
         body: String,
     ): Triple<String, String, String> {
-        val action = soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) }
+        val action = sanitizeSoapAction(soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) })
         val ctx = appContext
         val am = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         return when (action) {
@@ -488,97 +622,192 @@ object BiliCastReceiver {
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", "SetVolume", ""))
             }
 
-            "GetMute" ->
-                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", "GetMute", "<CurrentMute>0</CurrentMute>"))
+            "GetMute" -> {
+                val isMuted =
+                    if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        runCatching { am.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrDefault(false)
+                    } else {
+                        am?.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+                    }
+                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", "GetMute", "<CurrentMute>${if (isMuted) 1 else 0}</CurrentMute>"))
+            }
 
-            "SetMute" ->
+            "SetMute" -> {
+                val desired = extractXmlTag(body, "DesiredMute")?.trim()
+                val mute = desired == "1" || desired.equals("true", ignoreCase = true)
+                if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching {
+                        am.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
+                            0,
+                        )
+                    }
+                }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", "SetMute", ""))
+            }
 
             else ->
-                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", action.ifBlank { "Unknown" }, ""))
+                Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("RenderingControl", action, ""))
         }
     }
 
     private fun launchTarget(target: BiliCastTarget) {
         val ctx = appContext ?: return
-        mainHandler.post {
-            runCatching {
-                when (target) {
-                    is BiliCastTarget.Vod -> {
-                        val intent =
-                            Intent(ctx, PlayerActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                target.bvid?.let { putExtra(PlayerActivity.EXTRA_BVID, it) }
-                                target.aid?.let { putExtra(PlayerActivity.EXTRA_AID, it) }
-                                target.cid?.let { putExtra(PlayerActivity.EXTRA_CID, it) }
-                                target.epId?.let { putExtra(PlayerActivity.EXTRA_EP_ID, it) }
-                                target.seasonId?.let { putExtra(PlayerActivity.EXTRA_SEASON_ID, it) }
-                                target.startPositionMs?.let { putExtra(PlayerActivity.EXTRA_START_POSITION_MS, it) }
+        when (target) {
+            is BiliCastTarget.Vod -> {
+                if (target.bvid.isNullOrBlank() && target.aid == null) {
+                    // Resolve Bangumi epId / seasonId on IO so PlayerActivity receives valid bvid/cid/aid.
+                    BlblApp.launchIo {
+                        val resolved =
+                            target.epId?.let { epId ->
+                                runCatching { BiliApi.bangumiSeasonDetailByEpId(epId) }.getOrNull()?.let { detail ->
+                                    val ep =
+                                        detail.episodes.firstOrNull { it.epId == epId }
+                                            ?: detail.extraSections.asSequence().flatMap { it.episodes.asSequence() }.firstOrNull { it.epId == epId }
+                                    if (ep != null && (!ep.bvid.isNullOrBlank() || (ep.aid ?: 0L) > 0L)) {
+                                        target.copy(
+                                            bvid = ep.bvid,
+                                            aid = ep.aid,
+                                            cid = ep.cid ?: target.cid,
+                                            seasonId = detail.seasonId.takeIf { it > 0L } ?: target.seasonId,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                }
                             }
-                        ctx.startActivity(intent)
+                        mainHandler.post {
+                            if (resolved != null) {
+                                startVodActivity(ctx, resolved)
+                            } else {
+                                startBangumiFallbackActivity(ctx, target)
+                            }
+                        }
                     }
+                } else {
+                    mainHandler.post { startVodActivity(ctx, target) }
+                }
+            }
 
-                    is BiliCastTarget.Live -> {
+            is BiliCastTarget.Live -> {
+                mainHandler.post {
+                    runCatching {
                         val intent =
                             Intent(ctx, LivePlayerActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                                 putExtra(LivePlayerActivity.EXTRA_ROOM_ID, target.roomId)
                             }
                         ctx.startActivity(intent)
+                    }.onFailure { t ->
+                        AppLog.w(TAG, "launch live cast target failed: $target", t)
                     }
                 }
-            }.onFailure { t ->
-                AppLog.w(TAG, "launch cast target failed: $target", t)
             }
         }
     }
 
+    private fun startVodActivity(ctx: Context, target: BiliCastTarget.Vod) {
+        runCatching {
+            val intent =
+                Intent(ctx, PlayerActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    target.bvid?.let { putExtra(PlayerActivity.EXTRA_BVID, it) }
+                    target.aid?.let { putExtra(PlayerActivity.EXTRA_AID, it) }
+                    target.cid?.let { putExtra(PlayerActivity.EXTRA_CID, it) }
+                    target.epId?.let { putExtra(PlayerActivity.EXTRA_EP_ID, it) }
+                    target.seasonId?.let { putExtra(PlayerActivity.EXTRA_SEASON_ID, it) }
+                    target.startPositionMs?.let {
+                        putExtra(PlayerActivity.EXTRA_START_POSITION_MS, it)
+                        putExtra(PlayerActivity.EXTRA_EXPLICIT_START_POSITION, true)
+                    }
+                }
+            ctx.startActivity(intent)
+        }.onFailure { t ->
+            AppLog.w(TAG, "launch vod cast target failed: $target", t)
+        }
+    }
+
+    private fun startBangumiFallbackActivity(ctx: Context, target: BiliCastTarget.Vod) {
+        runCatching {
+            val intent =
+                Intent(ctx, BangumiDetailActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    target.epId?.let { putExtra(BangumiDetailActivity.EXTRA_EP_ID, it) }
+                    target.seasonId?.let { putExtra(BangumiDetailActivity.EXTRA_SEASON_ID, it) }
+                }
+            ctx.startActivity(intent)
+        }.onFailure { t ->
+            AppLog.w(TAG, "launch bangumi cast fallback failed: $target", t)
+        }
+    }
+
     private fun runSsdpLoop() {
+        val groupAddr = runCatching { InetAddress.getByName(SSDP_ADDR) }.getOrNull() ?: return
         val sock =
             runCatching {
                 MulticastSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(SSDP_PORT))
-                    joinGroup(InetAddress.getByName(SSDP_ADDR))
+                    val lanIface = detectPreferredLanInterface()?.first
+                    if (lanIface != null) {
+                        joinGroup(InetSocketAddress(groupAddr, SSDP_PORT), lanIface)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        joinGroup(groupAddr)
+                    }
                 }
             }.onFailure { t ->
                 AppLog.w(TAG, "SSDP multicast bind failed (LAN HTTP cast still available)", t)
             }.getOrNull() ?: return
 
         multicastSocket = sock
-        val buf = ByteArray(4096)
-        while (running.get() && !sock.isClosed) {
-            try {
-                val packet = DatagramPacket(buf, buf.size)
-                sock.receive(packet)
-                val msg = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                if (!msg.startsWith("M-SEARCH", ignoreCase = true)) continue
-                val st =
-                    msg.lineSequence()
-                        .firstOrNull { it.startsWith("ST:", ignoreCase = true) }
-                        ?.substringAfter(':')
-                        ?.trim()
-                        .orEmpty()
-                if (!shouldRespondToSsdpSt(st)) continue
-                val lanIp = detectLanIpv4() ?: continue
-                val responseSt =
-                    if (st.equals("ssdp:all", ignoreCase = true) || st.isBlank()) {
-                        "urn:schemas-upnp-org:device:MediaRenderer:1"
-                    } else {
-                        st
-                    }
-                val resp =
-                    "HTTP/1.1 200 OK\r\n" +
-                        "CACHE-CONTROL: max-age=1800\r\n" +
-                        "EXT:\r\n" +
-                        "LOCATION: http://$lanIp:$boundPort/description.xml\r\n" +
-                        "SERVER: Android/12 UPnP/1.1 bzbz/1.3\r\n" +
-                        "ST: $responseSt\r\n" +
-                        "USN: uuid:$udnUuid::$responseSt\r\n\r\n"
-                val respBytes = resp.toByteArray(Charsets.UTF_8)
-                sock.send(DatagramPacket(respBytes, respBytes.size, packet.address, packet.port))
-            } catch (_: Throwable) {
-                if (!running.get()) break
+        try {
+            if (!running.get()) return
+            val buf = ByteArray(4096)
+            while (running.get() && !sock.isClosed) {
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    sock.receive(packet)
+                    val msg = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                    if (!msg.startsWith("M-SEARCH", ignoreCase = true)) continue
+                    val st =
+                        msg.lineSequence()
+                            .firstOrNull { it.startsWith("ST:", ignoreCase = true) }
+                            ?.substringAfter(':')
+                            ?.trim()
+                            .orEmpty()
+                    if (!shouldRespondToSsdpSt(st)) continue
+                    val lanIp = detectPreferredLanInterface()?.second?.hostAddress ?: cachedLanIp ?: continue
+                    cachedLanIp = lanIp
+                    val responseSt =
+                        if (st.equals("ssdp:all", ignoreCase = true) || st.isBlank()) {
+                            "urn:schemas-upnp-org:device:MediaRenderer:1"
+                        } else {
+                            st
+                        }
+                    val resp =
+                        "HTTP/1.1 200 OK\r\n" +
+                            "CACHE-CONTROL: max-age=1800\r\n" +
+                            "EXT:\r\n" +
+                            "LOCATION: http://$lanIp:$boundPort/description.xml\r\n" +
+                            "SERVER: Android/12 UPnP/1.1 bzbz/1.3\r\n" +
+                            "ST: $responseSt\r\n" +
+                            "USN: uuid:$udnUuid::$responseSt\r\n\r\n"
+                    val respBytes = resp.toByteArray(Charsets.UTF_8)
+                    sock.send(DatagramPacket(respBytes, respBytes.size, packet.address, packet.port))
+                } catch (_: Throwable) {
+                    if (!running.get()) break
+                }
+            }
+        } finally {
+            runCatching {
+                @Suppress("DEPRECATION")
+                sock.leaveGroup(groupAddr)
+            }
+            runCatching { sock.close() }
+            if (multicastSocket === sock) {
+                multicastSocket = null
             }
         }
     }
@@ -627,18 +856,29 @@ object BiliCastReceiver {
 </root>"""
     }
 
-    private fun wrapSoapResponse(service: String, action: String, innerXml: String): String =
-        """<?xml version="1.0" encoding="utf-8"?>
+    private fun sanitizeSoapAction(raw: String): String =
+        SANITIZE_SOAP_ACTION_REGEX.replace(raw, "").ifBlank { "Unknown" }
+
+    private fun wrapSoapResponse(service: String, action: String, innerXml: String): String {
+        val safeAction = sanitizeSoapAction(action)
+        return """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
-    <u:${action}Response xmlns:u="urn:schemas-upnp-org:service:$service:1">$innerXml</u:${action}Response>
+    <u:${safeAction}Response xmlns:u="urn:schemas-upnp-org:service:$service:1">$innerXml</u:${safeAction}Response>
   </s:Body>
 </s:Envelope>"""
+    }
 
-    private fun extractXmlTag(xml: String, tagName: String): String? {
-        val regex = Regex("<(?:[a-zA-Z0-9_]+:)?$tagName[^>]*>([\\s\\S]*?)</(?:[a-zA-Z0-9_]+:)?$tagName>", RegexOption.IGNORE_CASE)
-        val raw = regex.find(xml)?.groupValues?.getOrNull(1)?.trim() ?: return null
-        return BiliCastUriParser.unescapeXml(raw)
+    internal fun extractXmlTag(xml: String, tagName: String): String? {
+        val escapedTag = Regex.escape(tagName)
+        val selfClosing = Regex("<(?:[a-zA-Z0-9_]+:)?$escapedTag(?:\\s[^>]*)?/>", RegexOption.IGNORE_CASE)
+        val paired = Regex("<(?:[a-zA-Z0-9_]+:)?$escapedTag(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[a-zA-Z0-9_]+:)?$escapedTag\\s*>", RegexOption.IGNORE_CASE)
+        val pairedMatch = paired.find(xml)
+        if (pairedMatch != null) {
+            return BiliCastUriParser.unescapeXml(pairedMatch.groupValues[1].trim())
+        }
+        if (selfClosing.containsMatchIn(xml)) return ""
+        return null
     }
 
     private fun extractSoapActionFromBody(body: String): String {
@@ -673,39 +913,87 @@ object BiliCastReceiver {
         return null
     }
 
+    private fun readChunkedBody(input: BufferedInputStream): ByteArray? {
+        val out = ByteArrayOutputStream(2048)
+        while (true) {
+            val sizeLine = readLineCrlf(input) ?: break
+            val sizeHex = sizeLine.substringBefore(';').trim()
+            val chunkSize = sizeHex.toIntOrNull(16) ?: break
+            if (chunkSize <= 0) {
+                readLineCrlf(input)
+                break
+            }
+            if (out.size() + chunkSize > MAX_HTTP_BODY_BYTES) return null
+            val buf = ByteArray(chunkSize)
+            var read = 0
+            while (read < chunkSize) {
+                val n = input.read(buf, read, chunkSize - read)
+                if (n <= 0) break
+                read += n
+            }
+            out.write(buf, 0, read)
+            readLineCrlf(input) // trailing CRLF
+        }
+        return out.toByteArray()
+    }
+
+    private fun readLineCrlf(input: BufferedInputStream): String? {
+        val sb = StringBuilder(32)
+        while (sb.length < 256) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\r'.code) continue
+            if (b == '\n'.code) return sb.toString()
+            sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
+
     private fun writeHttpResponse(
         socket: Socket,
         status: String,
         contentType: String,
         body: String,
+        extraHeaders: Map<String, String> = emptyMap(),
     ) {
         val bodyBytes = body.toByteArray(Charsets.UTF_8)
         val header =
-            "HTTP/1.1 $status\r\n" +
-                "Content-Type: $contentType\r\n" +
-                "Content-Length: ${bodyBytes.size}\r\n" +
-                "Connection: close\r\n\r\n"
+            buildString {
+                append("HTTP/1.1 ").append(status).append("\r\n")
+                append("Content-Type: ").append(contentType).append("\r\n")
+                append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                for ((k, v) in extraHeaders) {
+                    append(k).append(": ").append(v).append("\r\n")
+                }
+                append("Connection: close\r\n\r\n")
+            }
         val out = socket.getOutputStream()
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(bodyBytes)
         out.flush()
     }
 
-    private fun detectLanIpv4(): String? {
+    private fun detectPreferredLanInterface(): Pair<NetworkInterface, Inet4Address>? {
         return runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+            var fallback: Pair<NetworkInterface, Inet4Address>? = null
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
+                if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) continue
+                val nameLower = iface.name.orEmpty().lowercase(Locale.US)
+                if (VPN_OR_CELLULAR_PREFIXES.any { nameLower.startsWith(it) }) continue
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        return@runCatching addr.hostAddress
+                        if (nameLower.startsWith("wlan") || nameLower.startsWith("eth") || nameLower.startsWith("en")) {
+                            return@runCatching iface to addr
+                        }
+                        if (fallback == null) fallback = iface to addr
                     }
                 }
             }
-            null
+            fallback
         }.getOrNull()
     }
 

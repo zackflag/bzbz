@@ -10,6 +10,7 @@ import blbl.cat3399.core.paging.PagedGridStateMachine
 import blbl.cat3399.core.paging.appliedOrNull
 import blbl.cat3399.core.ui.AppToast
 import blbl.cat3399.core.ui.popup.AppPopup
+import blbl.cat3399.feature.video.VideoCardVisibilityFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -307,12 +308,14 @@ class SearchInteractor(
                             tabIndexAtStart = tabIndexAtStart,
                             tabAtStart = tabAtStart,
                             fetch = { page ->
-                                BiliApi.searchVideo(keyword = keyword, page = page, order = state.currentVideoOrder.apiValue)
+                                val raw = BiliApi.searchVideo(keyword = keyword, page = page, order = state.currentVideoOrder.apiValue)
+                                val visible = VideoCardVisibilityFilter.filterVisible(raw.items, applyContentRules = true)
+                                raw.copy(items = visible)
                             },
                             idOf = { it.bvid },
                             loaded = state.loadedBvids,
                             endReachedOf = { page, res, filtered ->
-                                filtered.isEmpty() || (res.pages > 0 && page >= res.pages)
+                                (res.pages > 0 && page >= res.pages) || (res.pages <= 0 && filtered.isEmpty())
                             },
                             apply = { items, appliedRefresh ->
                                 if (appliedRefresh) renderer.videoAdapter.submit(items) else renderer.videoAdapter.append(items)

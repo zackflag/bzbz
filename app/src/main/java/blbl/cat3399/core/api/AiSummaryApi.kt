@@ -9,13 +9,13 @@ import org.json.JSONObject
 import java.util.Locale
 
 data class VideoAiSummaryPoint(
-    val timestampSec: Long,
+    val timestampSec: Long?,
     val content: String,
 )
 
 data class VideoAiSummaryOutline(
     val title: String,
-    val timestampSec: Long,
+    val timestampSec: Long?,
     val points: List<VideoAiSummaryPoint>,
 )
 
@@ -26,12 +26,13 @@ data class VideoAiSummary(
     val outlines: List<VideoAiSummaryOutline>,
 ) {
     val hasContent: Boolean
-        get() = summary.isNotBlank() || outlines.isNotEmpty()
+        get() = resultCode == 0 && (summary.isNotBlank() || outlines.isNotEmpty())
 }
 
 data class AiSummaryDisplayRow(
     val label: String,
     val timestampMs: Long?,
+    val fullText: String? = null,
 )
 
 object AiSummaryApi {
@@ -46,26 +47,7 @@ object AiSummaryApi {
         require(safeBvid.isNotBlank() && cid > 0L) { "缺少 bvid 或 cid" }
         return withContext(Dispatchers.IO) {
             try {
-                val keys = BiliClient.ensureWbiKeys()
-                val params =
-                    LinkedHashMap<String, String>().apply {
-                        put("bvid", safeBvid)
-                        put("cid", cid.toString())
-                        upMid?.takeIf { it > 0L }?.let { put("up_mid", it.toString()) }
-                    }
-                val url =
-                    BiliClient.signedWbiUrl(
-                        path = "/x/web-interface/view/conclusion/get",
-                        params = params,
-                        keys = keys,
-                    )
-                val json = BiliClient.getJson(url)
-                val apiCode = json.optInt("code", -1)
-                if (apiCode != 0) {
-                    val msg = json.optString("message", "").trim().ifBlank { "获取 AI 总结失败（code=$apiCode）" }
-                    throw BiliApiException(apiCode = apiCode, apiMessage = msg)
-                }
-                parseDataObject(json.optJSONObject("data"))
+                fetchOnce(safeBvid, cid, upMid, retryOnWbiFailure = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -75,6 +57,41 @@ object AiSummaryApi {
         }
     }
 
+    private suspend fun fetchOnce(
+        bvid: String,
+        cid: Long,
+        upMid: Long?,
+        retryOnWbiFailure: Boolean,
+    ): VideoAiSummary {
+        val keys = BiliClient.ensureWbiKeys()
+        val params =
+            LinkedHashMap<String, String>().apply {
+                put("bvid", bvid)
+                put("cid", cid.toString())
+                upMid?.takeIf { it > 0L }?.let { put("up_mid", it.toString()) }
+            }
+        val url =
+            BiliClient.signedWbiUrl(
+                path = "/x/web-interface/view/conclusion/get",
+                params = params,
+                keys = keys,
+            )
+        val json = BiliClient.getJson(url)
+        val apiCode = json.optInt("code", -1)
+        if (apiCode != 0) {
+            if (retryOnWbiFailure && (apiCode == -403 || apiCode == -352)) {
+                BiliClient.clearWbiKeys()
+                return fetchOnce(bvid, cid, upMid, retryOnWbiFailure = false)
+            }
+            val msg =
+                json.optCleanString("message")
+                    .ifBlank { json.optCleanString("msg") }
+                    .ifBlank { "获取 AI 总结失败（code=$apiCode）" }
+            throw BiliApiException(apiCode = apiCode, apiMessage = msg)
+        }
+        return parseDataObject(json.optJSONObject("data"))
+    }
+
     internal fun parseDataObject(data: JSONObject?): VideoAiSummary {
         if (data == null) {
             return VideoAiSummary(resultCode = 1, resultType = 0, summary = "", outlines = emptyList())
@@ -82,23 +99,26 @@ object AiSummaryApi {
         val resultCode = data.optInt("code", 1)
         val modelResult = data.optJSONObject("model_result")
             ?: return VideoAiSummary(resultCode = resultCode, resultType = 0, summary = "", outlines = emptyList())
+        if (resultCode != 0) {
+            return VideoAiSummary(resultCode = resultCode, resultType = 0, summary = "", outlines = emptyList())
+        }
         val resultType = modelResult.optInt("result_type", 0)
-        val summary = modelResult.optString("summary", "").trim()
+        val summary = modelResult.optCleanString("summary")
         val outlinesArr = modelResult.optJSONArray("outline")
         val outlines = ArrayList<VideoAiSummaryOutline>()
         if (outlinesArr != null) {
             for (i in 0 until outlinesArr.length()) {
                 val obj = outlinesArr.optJSONObject(i) ?: continue
-                val title = obj.optString("title", "").trim()
-                val ts = obj.optLong("timestamp", -1L).coerceAtLeast(0L)
+                val title = obj.optCleanString("title")
+                val ts = obj.optNonNegativeLong("timestamp")
                 val partArr = obj.optJSONArray("part_outline")
                 val points = ArrayList<VideoAiSummaryPoint>()
                 if (partArr != null) {
                     for (j in 0 until partArr.length()) {
                         val pObj = partArr.optJSONObject(j) ?: continue
-                        val content = pObj.optString("content", "").trim()
+                        val content = pObj.optCleanString("content")
                         if (content.isBlank()) continue
-                        val pTs = pObj.optLong("timestamp", ts).coerceAtLeast(0L)
+                        val pTs = pObj.optNonNegativeLong("timestamp") ?: ts
                         points.add(VideoAiSummaryPoint(timestampSec = pTs, content = content))
                     }
                 }
@@ -126,25 +146,30 @@ object AiSummaryApi {
         if (summary.summary.isNotBlank()) {
             rows.add(
                 AiSummaryDisplayRow(
-                    label = "【摘要】${summary.summary}",
+                    label = "【摘要 · 点按查看全文】${summary.summary}",
                     timestampMs = null,
+                    fullText = summary.summary,
                 ),
             )
         }
         for (outline in summary.outlines) {
             if (outline.title.isNotBlank()) {
+                val prefix = outline.timestampSec?.let { "${formatTimestamp(it)}  " }.orEmpty()
                 rows.add(
                     AiSummaryDisplayRow(
-                        label = "${formatTimestamp(outline.timestampSec)}  ${outline.title}",
-                        timestampMs = outline.timestampSec * 1000L,
+                        label = "$prefix${outline.title}",
+                        timestampMs = outline.timestampSec?.times(1000L),
+                        fullText = outline.title,
                     ),
                 )
             }
             for (point in outline.points) {
+                val prefix = point.timestampSec?.let { "${formatTimestamp(it)}  " }.orEmpty()
                 rows.add(
                     AiSummaryDisplayRow(
-                        label = "  ${formatTimestamp(point.timestampSec)}  ${point.content}",
-                        timestampMs = point.timestampSec * 1000L,
+                        label = "  $prefix${point.content}",
+                        timestampMs = point.timestampSec?.times(1000L),
+                        fullText = point.content,
                     ),
                 )
             }
@@ -169,5 +194,16 @@ object AiSummaryApi {
         } else {
             String.format(Locale.US, "%02d:%02d", m, s)
         }
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        if (isNull(key)) return ""
+        return optString(key, "").trim()
+    }
+
+    private fun JSONObject.optNonNegativeLong(key: String): Long? {
+        if (isNull(key) || !has(key)) return null
+        val v = optLong(key, -1L)
+        return v.takeIf { it >= 0L }
     }
 }

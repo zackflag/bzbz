@@ -4,8 +4,8 @@ import blbl.cat3399.core.model.Danmaku
 import java.util.Locale
 
 /**
- * Merges identical danmaku texts occurring within a short sliding window into `"<text> ×N"`
- * so spam bursts don't obscure the video or spike draw cost on TV devices.
+ * Merges identical danmaku texts occurring within a short sliding window (per display mode) into
+ * `"<text> ×N"` so spam bursts don't obscure the video or spike draw cost on TV devices.
  */
 object DanmakuDuplicateMerger {
     const val DEFAULT_WINDOW_MS: Int = 8_000
@@ -14,6 +14,7 @@ object DanmakuDuplicateMerger {
         val first: Danmaku,
         var count: Int = 1,
         var maxWeight: Int = first.weight,
+        var mergedAttr: Int = first.attr,
     )
 
     fun merge(
@@ -23,25 +24,25 @@ object DanmakuDuplicateMerger {
         if (sortedDanmakus.size <= 1) return sortedDanmakus
         val safeWindow = windowMs.coerceAtLeast(1_000)
 
-        // Track output slots in chronological order; mergeable items update their bucket in place.
         val slots = ArrayList<Any>(sortedDanmakus.size)
         val activeByKey = HashMap<String, Bucket>(minOf(sortedDanmakus.size, 256))
 
         for (dm in sortedDanmakus) {
-            // Only merge standard scrolling/top/bottom modes; preserve special/mode 7+ danmaku verbatim.
             if (dm.mode !in 1..6) {
                 slots.add(dm)
                 continue
             }
-            val key = normalizeKey(dm.text)
-            if (key.isEmpty()) {
+            val normText = normalizeKey(dm.text)
+            if (normText.isEmpty()) {
                 slots.add(dm)
                 continue
             }
+            val key = "${dm.mode}|$normText"
             val existing = activeByKey[key]
             if (existing != null && dm.timeMs - existing.first.timeMs <= safeWindow) {
                 existing.count++
                 if (dm.weight > existing.maxWeight) existing.maxWeight = dm.weight
+                existing.mergedAttr = existing.mergedAttr or dm.attr
             } else {
                 val bucket = Bucket(first = dm)
                 activeByKey[key] = bucket
@@ -60,8 +61,9 @@ object DanmakuDuplicateMerger {
                     } else {
                         out.add(
                             first.copy(
-                                text = "${first.text} ×${slot.count}",
+                                text = "${first.text.trim()} ×${slot.count}",
                                 weight = slot.maxWeight,
+                                attr = slot.mergedAttr,
                             ),
                         )
                     }

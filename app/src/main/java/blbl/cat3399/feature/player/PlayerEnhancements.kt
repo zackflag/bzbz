@@ -404,35 +404,58 @@ internal fun PlayerActivity.showAiSummaryDialog() {
         AppToast.show(this, "当前视频不支持 AI 总结")
         return
     }
+    if (aiSummaryJob?.isActive == true) return
     AppToast.show(this, "正在获取 AI 视频总结…")
-    lifecycleScope.launch {
-        try {
-            val upMid = currentUpMid.takeIf { it > 0L }
-            val summary = AiSummaryApi.fetch(bvid = safeBvid, cid = safeCid, upMid = upMid)
-            if (isFinishing || isDestroyed || currentCid != safeCid) return@launch
-            if (!summary.hasContent) {
-                AppToast.show(this@showAiSummaryDialog, AiSummaryApi.emptyReasonText(summary))
-                return@launch
-            }
-            val rows = AiSummaryApi.buildDisplayRows(summary)
-            showSettingsSingleChoiceDialog(
-                title = "AI 视频总结（点击时间点跳转）",
-                items = rows.map { it.label },
-                checkedIndex = 0,
-            ) { which, _ ->
-                val tsMs = rows.getOrNull(which)?.timestampMs ?: return@showSettingsSingleChoiceDialog
-                val engine = player ?: return@showSettingsSingleChoiceDialog
-                engine.seekTo(tsMs)
-                binding.danmakuView.notifySeek(tsMs)
-                showSeekHint("已跳转至 ${formatHms(tsMs)}", hold = false)
-                setControlsVisible(false)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            if (!isFinishing && !isDestroyed) {
-                AppToast.show(this@showAiSummaryDialog, "获取 AI 总结失败：${t.message ?: "请稍后重试"}")
+    aiSummaryJob =
+        lifecycleScope.launch {
+            try {
+                val upMid = currentUpMid.takeIf { it > 0L }
+                val summary = AiSummaryApi.fetch(bvid = safeBvid, cid = safeCid, upMid = upMid)
+                if (isFinishing || isDestroyed || currentCid != safeCid) return@launch
+                if (!summary.hasContent) {
+                    AppToast.show(this@showAiSummaryDialog, AiSummaryApi.emptyReasonText(summary))
+                    return@launch
+                }
+                val rows = AiSummaryApi.buildDisplayRows(summary)
+                if (rows.size == 1 && rows[0].timestampMs == null) {
+                    AppPopup.message(
+                        context = this@showAiSummaryDialog,
+                        title = "AI 视频总结",
+                        message = rows[0].fullText ?: rows[0].label,
+                        positiveText = "关闭",
+                    )
+                    return@launch
+                }
+                showSettingsSingleChoiceDialog(
+                    title = "AI 视频总结（点击时间点跳转）",
+                    items = rows.map { it.label },
+                    checkedIndex = 0,
+                ) { which, _ ->
+                    val row = rows.getOrNull(which) ?: return@showSettingsSingleChoiceDialog
+                    val tsMs = row.timestampMs
+                    if (tsMs == null) {
+                        AppPopup.message(
+                            context = this@showAiSummaryDialog,
+                            title = "AI 视频摘要",
+                            message = row.fullText ?: row.label,
+                            positiveText = "关闭",
+                        )
+                        return@showSettingsSingleChoiceDialog
+                    }
+                    val engine = player ?: return@showSettingsSingleChoiceDialog
+                    engine.seekTo(tsMs)
+                    binding.danmakuView.notifySeek(tsMs)
+                    showSeekHint("已跳转至 ${formatHms(tsMs)}", hold = false)
+                    setControlsVisible(false)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed) {
+                    AppToast.show(this@showAiSummaryDialog, "获取 AI 总结失败：${t.message ?: "请稍后重试"}")
+                }
+            } finally {
+                aiSummaryJob = null
             }
         }
-    }
 }

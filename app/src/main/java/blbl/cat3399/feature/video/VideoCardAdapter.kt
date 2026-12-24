@@ -225,7 +225,7 @@ class VideoCardAdapter(
 
     private fun updateSelectedActionIndex(index: Int) {
         val expandedKey = expandedCardStableKey ?: return
-        val targetIndex = index.coerceIn(0, ACTION_BUTTON_COUNT - 1)
+        val targetIndex = index.coerceIn(0, MAX_ACTION_BUTTON_COUNT - 1)
         if (selectedActionIndex == targetIndex) return
         selectedActionIndex = targetIndex
         notifyExpandedKeyChanged(expandedKey)
@@ -269,8 +269,8 @@ class VideoCardAdapter(
         position: Int,
     ): ActionOverlayUi? {
         if (!isOverlayExpanded(item)) return null
-        val actions = actionDelegate?.manualActions(item, position).orEmpty().take(ACTION_BUTTON_COUNT)
-        if (actions.size != ACTION_BUTTON_COUNT) return null
+        val actions = actionDelegate?.manualActions(item, position).orEmpty().take(MAX_ACTION_BUTTON_COUNT)
+        if (actions.isEmpty()) return null
         return ActionOverlayUi(
             actions = actions,
             selectedIndex = selectedActionIndex.takeIf { it in actions.indices } ?: NO_ACTION_SELECTED,
@@ -279,7 +279,7 @@ class VideoCardAdapter(
 
     companion object {
         private const val NO_ACTION_SELECTED = -1
-        private const val ACTION_BUTTON_COUNT = 4
+        private const val MAX_ACTION_BUTTON_COUNT = 5
     }
 
     class Vh(
@@ -489,6 +489,7 @@ class VideoCardAdapter(
                     binding.btnActionDetail,
                     binding.btnActionUp,
                     binding.btnActionDismiss,
+                    binding.btnActionUndo,
                 )
             val actionIcons =
                 listOf(
@@ -496,26 +497,31 @@ class VideoCardAdapter(
                     binding.ivActionDetail,
                     binding.ivActionUp,
                     binding.ivActionDismiss,
+                    binding.ivActionUndo,
                 )
 
             if (overlayUi == null) {
                 actionButtons.forEach { it.isSelected = false }
+                binding.btnActionUndo.isVisible = false
                 binding.ivActionDismiss.contentDescription = binding.root.context.getString(R.string.video_card_action_not_interested)
                 binding.root.setDpadItemKeyHandler(null)
                 return
             }
 
-            overlayUi.actions.forEachIndexed { index, action ->
-                actionButtons[index].isSelected = overlayUi.selectedIndex == index
-                actionIcons[index].setImageResource(action.iconResId)
-                actionIcons[index].contentDescription = action.contentDescription
-                actionButtons[index].setOnClickListener {
-                    val pos = bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: return@setOnClickListener
-                    onOverlayActionClick(item, pos, index)
-                }
-            }
             actionButtons.forEachIndexed { index, button ->
-                button.isSelected = overlayUi.selectedIndex == index
+                val action = overlayUi.actions.getOrNull(index)
+                button.isVisible = action != null
+                button.isSelected = action != null && overlayUi.selectedIndex == index
+                if (action != null) {
+                    actionIcons[index].setImageResource(action.iconResId)
+                    actionIcons[index].contentDescription = action.contentDescription
+                    button.setOnClickListener {
+                        val pos = bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION } ?: return@setOnClickListener
+                        onOverlayActionClick(item, pos, index)
+                    }
+                } else {
+                    button.setOnClickListener(null)
+                }
             }
 
             binding.root.setDpadItemKeyHandler(

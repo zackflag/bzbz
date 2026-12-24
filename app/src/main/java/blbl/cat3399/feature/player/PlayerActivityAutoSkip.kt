@@ -146,6 +146,7 @@ internal fun PlayerActivity.updateProgressUi() {
     maybeTickAutoSkipSegments(posMs = pos)
     maybeUpdateAutoNext(posMs = pos, durationMs = duration)
     updateBufferingOverlay()
+    updateCastStateSnapshot()
 }
 
 internal fun PlayerActivity.cancelPendingAutoResume(reason: String) {

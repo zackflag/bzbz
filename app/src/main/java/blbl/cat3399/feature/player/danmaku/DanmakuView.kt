@@ -40,8 +40,15 @@ class DanmakuView @JvmOverloads constructor(
 
     @Volatile private var webMask: DanmakuWebMask? = null
     @Volatile private var smartMaskEnabled: Boolean = false
+    @Volatile private var backgroundPaused: Boolean = false
     private val maskPath = Path()
-    private val maskPaint =
+    private val maskKeepPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFF000000.toInt()
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+    private val maskCutoutPaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = 0xFF000000.toInt()
@@ -50,6 +57,7 @@ class DanmakuView @JvmOverloads constructor(
     private var lastMaskFrameTimeMs: Long = Long.MIN_VALUE
     private var lastMaskWidth: Int = 0
     private var lastMaskHeight: Int = 0
+    private var lastMaskKeepInside: Boolean = true
     private var maskPathNonEmpty: Boolean = false
 
     // Keep danmaku anchored to the video edge; window insets made the first lane drift on 16:9 TVs.
@@ -188,10 +196,20 @@ class DanmakuView @JvmOverloads constructor(
     }
 
     fun setWebMask(mask: DanmakuWebMask?) {
+        webMask?.setOnSegmentDecodedListener(null)
         webMask = mask
+        mask?.setOnSegmentDecodedListener { postInvalidate() }
         lastMaskFrameTimeMs = Long.MIN_VALUE
         maskPathNonEmpty = false
         maskPath.reset()
+        invalidate()
+    }
+
+    fun hasWebMask(): Boolean = webMask != null
+
+    fun setBackgroundPaused(paused: Boolean) {
+        if (backgroundPaused == paused) return
+        backgroundPaused = paused
         invalidate()
     }
 
@@ -258,7 +276,7 @@ class DanmakuView @JvmOverloads constructor(
         updateViewportIfNeeded()
         updateInvalidateArea(cfg)
 
-        if (!cfg.enabled) {
+        if (!cfg.enabled || backgroundPaused) {
             player.draw(
                 canvas = canvas,
                 rawPositionMs = 0L,
@@ -286,7 +304,7 @@ class DanmakuView @JvmOverloads constructor(
 
         val t0 = if (debugEnabled) System.nanoTime() else 0L
         val activeMaskFrame =
-            if (smartMaskEnabled) {
+            if (smartMaskEnabled && player.debugSnapshot().count > 0) {
                 webMask?.frameAt(rawPos)
             } else {
                 null
@@ -304,7 +322,7 @@ class DanmakuView @JvmOverloads constructor(
                     playbackSpeed = speed,
                     config = cfg,
                 )
-                canvas.drawPath(maskPath, maskPaint)
+                canvas.drawPath(maskPath, if (lastMaskKeepInside) maskKeepPaint else maskCutoutPaint)
                 canvas.restoreToCount(saveCount)
             } else {
                 player.draw(
@@ -339,13 +357,14 @@ class DanmakuView @JvmOverloads constructor(
         lastMaskFrameTimeMs = frame.timeMs
         lastMaskWidth = viewW
         lastMaskHeight = viewH
+        lastMaskKeepInside = frame.keepInside
         maskPath.reset()
+        maskPath.fillType = if (frame.useEvenOdd) Path.FillType.EVEN_ODD else Path.FillType.WINDING
         val vbW = frame.viewBoxWidth.takeIf { it > 0f } ?: viewW.toFloat()
         val vbH = frame.viewBoxHeight.takeIf { it > 0f } ?: viewH.toFloat()
-        // Fit mask preserving video aspect ratio inside the player viewport.
         val scale = minOf(viewW.toFloat() / vbW, viewH.toFloat() / vbH)
-        val offsetX = (viewW.toFloat() - vbW * scale) * 0.5f
-        val offsetY = (viewH.toFloat() - vbH * scale) * 0.5f
+        val offsetX = (viewW.toFloat() - vbW * scale) * 0.5f - frame.viewBoxMinX * scale
+        val offsetY = (viewH.toFloat() - vbH * scale) * 0.5f - frame.viewBoxMinY * scale
         for (d in frame.pathDataList) {
             SvgPathToAndroidPath.appendToPath(
                 pathData = d,

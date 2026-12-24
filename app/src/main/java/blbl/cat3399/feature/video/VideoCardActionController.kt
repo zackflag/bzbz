@@ -1,6 +1,7 @@
 package blbl.cat3399.feature.video
 
 import android.content.Context
+import blbl.cat3399.BlblApp
 import blbl.cat3399.R
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.api.BiliApiException
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface VideoCardDismissBehavior {
     data object LocalNotInterested : VideoCardDismissBehavior
@@ -39,8 +41,8 @@ class VideoCardActionController(
     private val longPressActionProvider: () -> String = { BiliClient.prefs.videoCardLongPressAction },
 ) : VideoCardActionDelegate {
     private val inFlightActionKeys = HashSet<String>()
-    private var pendingDislikeReportKey: String? = null
-    private var pendingDislikeReportJob: Job? = null
+    private var lastLocalDismissed: VideoCardVisibilityFilter.DismissedCardEntry? = null
+    private val cancelledDislikeKeys = ConcurrentHashMap.newKeySet<String>()
 
     fun updateScope(
         context: Context,
@@ -66,7 +68,7 @@ class VideoCardActionController(
             add(VideoCardQuickAction.dismiss(context.getString(dismissActionLabelRes())))
             if (dismissBehavior == VideoCardDismissBehavior.LocalNotInterested &&
                 onCardRestored != null &&
-                VideoCardVisibilityFilter.lastDismissedEntry() != null
+                lastLocalDismissed != null
             ) {
                 add(VideoCardQuickAction.undoDismiss("撤销上次不感兴趣"))
             }
@@ -128,16 +130,14 @@ class VideoCardActionController(
     }
 
     private fun undoLastDismiss() {
-        val restored = VideoCardVisibilityFilter.undoLastHidden()
+        val restored = lastLocalDismissed
         if (restored == null) {
             AppToast.show(context, "暂无可撤销的不感兴趣记录")
             return
         }
-        if (pendingDislikeReportKey == restored.stableKey) {
-            pendingDislikeReportJob?.cancel()
-            pendingDislikeReportJob = null
-            pendingDislikeReportKey = null
-        }
+        lastLocalDismissed = null
+        cancelledDislikeKeys.add(restored.stableKey)
+        VideoCardVisibilityFilter.unhide(restored.stableKey)
         onCardRestored?.invoke(restored.card, restored.position)
         AppToast.show(context, "已撤销不感兴趣：${restored.card.title.take(18)}")
     }
@@ -149,7 +149,16 @@ class VideoCardActionController(
                 if (!markInFlight(actionKey)) return
 
                 val stableKey = card.stableKey()
-                VideoCardVisibilityFilter.hideCard(card = card, position = position)
+                cancelledDislikeKeys.remove(stableKey)
+                VideoCardVisibilityFilter.hide(stableKey)
+                if (onCardRestored != null) {
+                    lastLocalDismissed =
+                        VideoCardVisibilityFilter.DismissedCardEntry(
+                            card = card,
+                            position = position.coerceAtLeast(0),
+                            stableKey = stableKey,
+                        )
+                }
                 onCardRemoved(stableKey)
                 val hint =
                     if (onCardRestored != null) {
@@ -159,27 +168,23 @@ class VideoCardActionController(
                     }
                 AppToast.show(context, hint)
 
-                pendingDislikeReportKey = stableKey
-                pendingDislikeReportJob =
-                    scope.launch {
-                        try {
-                            if (onCardRestored != null) {
-                                delay(4_000L)
-                            }
-                            withContext(Dispatchers.IO) {
-                                BiliApi.videoFeedbackDislike(card)
-                            }
-                        } catch (t: Throwable) {
-                            if (t is CancellationException) throw t
-                            AppLog.w("VideoCardAction", "report not interested failed stableKey=$stableKey", t)
-                        } finally {
-                            if (pendingDislikeReportKey == stableKey) {
-                                pendingDislikeReportKey = null
-                                pendingDislikeReportJob = null
-                            }
-                            clearInFlight(actionKey)
+                // Run on app-scoped IO so switching tabs within 4s does not silently drop feedback.
+                val shouldDelay = onCardRestored != null
+                BlblApp.launchIo {
+                    try {
+                        if (shouldDelay) {
+                            delay(4_000L)
+                            if (cancelledDislikeKeys.remove(stableKey)) return@launchIo
                         }
+                        BiliApi.videoFeedbackDislike(card)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        AppLog.w("VideoCardAction", "report not interested failed stableKey=$stableKey", t)
+                    } finally {
+                        cancelledDislikeKeys.remove(stableKey)
+                        clearInFlight(actionKey)
                     }
+                }
             }
 
             else -> {

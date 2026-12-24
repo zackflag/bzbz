@@ -310,7 +310,9 @@ class PlayerActivity : BaseActivity() {
     private var danmakuSeg1RetryCount: Int = 0
     internal var currentDmMaskUrl: String? = null
     internal var currentDmMaskFps: Int = 15
+    private var loadedDmMaskCid: Long = -1L
     private var danmakuMaskLoadJob: kotlinx.coroutines.Job? = null
+    internal var aiSummaryJob: kotlinx.coroutines.Job? = null
     private var danmakuLoadGeneration: Int = 0
     private var lastDanmakuPrefetchAtMs: Long = 0L
     internal var playbackConstraints: PlaybackConstraints = PlaybackConstraints()
@@ -335,24 +337,33 @@ class PlayerActivity : BaseActivity() {
     internal var currentViewDurationMs: Long? = null
     private var exitCleanupRequested: Boolean = false
     private var exitCleanupReason: String? = null
+    internal var suppressAutoPipOnce: Boolean = false
+    private var backgroundAudioServiceStarted: Boolean = false
+    @Volatile private var cachedCastState: BiliCastPlaybackState = BiliCastPlaybackState()
+
+    internal fun updateCastStateSnapshot() {
+        val eng = player ?: return
+        cachedCastState =
+            BiliCastPlaybackState(
+                isPlaying = eng.isPlaying,
+                positionMs = eng.currentPosition.coerceAtLeast(0L),
+                durationMs = eng.duration.takeIf { it > 0L } ?: currentViewDurationMs ?: 0L,
+                title = currentMainTitle.orEmpty(),
+            )
+    }
+
     private val biliCastBridge =
         object : BiliCastPlaybackBridge {
-            override fun currentState(): BiliCastPlaybackState {
-                val eng = player
-                return BiliCastPlaybackState(
-                    isPlaying = eng?.isPlaying == true,
-                    positionMs = eng?.currentPosition?.coerceAtLeast(0L) ?: 0L,
-                    durationMs = eng?.duration?.takeIf { it > 0L } ?: currentViewDurationMs ?: 0L,
-                    title = currentMainTitle.orEmpty(),
-                )
-            }
+            override fun currentState(): BiliCastPlaybackState = cachedCastState
 
             override fun onCastPlay() {
                 player?.play()
+                updateCastStateSnapshot()
             }
 
             override fun onCastPause() {
                 player?.pause()
+                updateCastStateSnapshot()
             }
 
             override fun onCastStop() {
@@ -363,6 +374,7 @@ class PlayerActivity : BaseActivity() {
                 val eng = player ?: return
                 eng.seekTo(positionMs.coerceAtLeast(0L))
                 binding.danmakuView.notifySeek(positionMs.coerceAtLeast(0L))
+                updateCastStateSnapshot()
             }
         }
 
@@ -405,14 +417,17 @@ class PlayerActivity : BaseActivity() {
     private fun isCurrentlyInPipMode(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
 
-    private fun shouldKeepPlayingInBackground(): Boolean {
-        if (exitCleanupRequested || isFinishing || isDestroyed || isChangingConfigurations) return false
-        if (isCurrentlyInPipMode()) return true
+    private fun shouldKeepAudioInBackground(): Boolean {
+        if (exitCleanupRequested || isFinishing || isDestroyed || isChangingConfigurations || suppressAutoPipOnce) return false
         return session.backgroundAudioEnabled && (player?.isPlaying == true || player?.playWhenReady == true)
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (suppressAutoPipOnce) {
+            suppressAutoPipOnce = false
+            return
+        }
         if (
             BiliClient.prefs.playerAutoPipEnabled &&
             isPipSupportedOnDevice() &&
@@ -661,6 +676,7 @@ class PlayerActivity : BaseActivity() {
     internal var traceFirstFrameLogged: Boolean = false
 
     internal fun prepareTransientPlaybackExit() {
+        suppressAutoPipOnce = true
         val engine = player ?: return
         val shouldResume = engine.isPlaying || engine.playWhenReady
         transientPlaybackResumeRequested = shouldResume
@@ -853,7 +869,8 @@ class PlayerActivity : BaseActivity() {
         val seasonIdExtra = intent.getLongExtra(EXTRA_SEASON_ID, -1L).takeIf { it > 0 }
         val startPositionMsExtra =
             intent.getLongExtra(EXTRA_START_POSITION_MS, -1L)
-                .takeIf { intent.hasExtra(EXTRA_START_POSITION_MS) && it > 0L }
+                .takeIf { intent.hasExtra(EXTRA_START_POSITION_MS) && it >= 0L }
+        val explicitStartPositionExtra = intent.getBooleanExtra(EXTRA_EXPLICIT_START_POSITION, false)
         pageListToken = intent.getStringExtra(EXTRA_PLAYLIST_TOKEN)?.trim()?.takeIf { it.isNotBlank() }
         pageListIndex = intent.getIntExtra(EXTRA_PLAYLIST_INDEX, -1)
         val pageListIndexExtra = pageListIndex
@@ -894,7 +911,7 @@ class PlayerActivity : BaseActivity() {
         currentEpId = epIdExtra
         currentAid = aidExtra
         currentSeasonId = seasonIdExtra ?: parseBangumiSeasonIdFromSource(pageListSource)
-        if (startPositionMsExtra != null) {
+        if (startPositionMsExtra != null && !explicitStartPositionExtra && startPositionMsExtra > 0L) {
             pendingIntentResumeCandidate =
                 ResumeCandidate(
                     rawTime = startPositionMsExtra,
@@ -913,6 +930,7 @@ class PlayerActivity : BaseActivity() {
         pendingStartPositionMs =
             intent.getLongExtra(EXTRA_ENGINE_SWITCH_RESUME_POSITION_MS, -1L)
                 .takeIf { intent.hasExtra(EXTRA_ENGINE_SWITCH_RESUME_POSITION_MS) && it >= 0L }
+                ?: if (explicitStartPositionExtra) startPositionMsExtra else null
         pendingStartPlayWhenReady =
             if (intent.hasExtra(EXTRA_ENGINE_SWITCH_RESUME_PLAY_WHEN_READY)) {
                 intent.getBooleanExtra(EXTRA_ENGINE_SWITCH_RESUME_PLAY_WHEN_READY, true)
@@ -1081,6 +1099,7 @@ class PlayerActivity : BaseActivity() {
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     updatePlayPauseIcon(isPlaying)
+                    updateCastStateSnapshot()
                     restartAutoHideTimer()
                     // DanmakuView stops its own vsync loop when playback is paused; kick it on state changes.
                     binding.danmakuView.invalidate()
@@ -1940,14 +1959,16 @@ class PlayerActivity : BaseActivity() {
             transientPlaybackResumeRequested = null
         }
         super.onStop()
-        val keepPlayingBg = shouldKeepPlayingInBackground()
-        if (keepPlayingBg) {
-            if (!isCurrentlyInPipMode()) {
-                PlaybackAudioService.start(this, currentMainTitle ?: binding.tvTitle.text?.toString())
-            }
+        val keepAudioBg = shouldKeepAudioInBackground() && !isCurrentlyInPipMode()
+        if (keepAudioBg) {
+            binding.danmakuView.setBackgroundPaused(true)
             return
         }
-        PlaybackAudioService.stop(this)
+        BiliCastReceiver.unregisterPlaybackBridge(biliCastBridge)
+        if (backgroundAudioServiceStarted) {
+            PlaybackAudioService.stop(this)
+            backgroundAudioServiceStarted = false
+        }
         player?.pause()
         if ((exitCleanupRequested || isFinishing) && !isChangingConfigurations) {
             val tDetach = SystemClock.elapsedRealtime()
@@ -1969,8 +1990,14 @@ class PlayerActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
+        suppressAutoPipOnce = false
+        binding.danmakuView.setBackgroundPaused(false)
         BiliCastReceiver.registerPlaybackBridge(biliCastBridge)
-        PlaybackAudioService.stop(this)
+        if (backgroundAudioServiceStarted) {
+            PlaybackAudioService.stop(this)
+            backgroundAudioServiceStarted = false
+        }
+        updateCastStateSnapshot()
         val engine = player ?: return
         val exo = (engine as? ExoPlayerEngine)?.exoPlayer
         if (!resumeAfterDecoderRelease) return
@@ -2016,8 +2043,23 @@ class PlayerActivity : BaseActivity() {
         trace?.log("activity:onPause")
         // Pause as early as possible when leaving foreground (e.g. Home key).
         // Some TV boxes have vendor bugs with SurfaceView + codec when the surface is being torn down.
-        if (!shouldKeepPlayingInBackground()) {
-            player?.pause()
+        when {
+            isCurrentlyInPipMode() -> Unit
+            shouldKeepAudioInBackground() -> {
+                // Start foreground service in onPause (still foreground-eligible on Android 12+).
+                if (!backgroundAudioServiceStarted) {
+                    PlaybackAudioService.start(
+                        context = this,
+                        title = currentMainTitle ?: binding.tvTitle.text?.toString(),
+                        bvid = currentBvid,
+                        cid = currentCid,
+                        aid = currentAid,
+                        epId = currentEpId,
+                    )
+                    backgroundAudioServiceStarted = true
+                }
+            }
+            else -> player?.pause()
         }
         super.onPause()
         if (exitTraceStartAtMs > 0L) {
@@ -3528,25 +3570,34 @@ class PlayerActivity : BaseActivity() {
         danmakuSegmentItems.clear()
     }
 
+    internal fun cancelDanmakuMaskLoading() {
+        danmakuMaskLoadJob?.cancel()
+        danmakuMaskLoadJob = null
+    }
+
     internal fun ensureDanmakuWebMaskLoaded(maskUrl: String?, fps: Int = 15) {
         currentDmMaskUrl = maskUrl
         currentDmMaskFps = fps
         binding.danmakuView.setSmartMaskEnabled(session.danmaku.smartMaskEnabled)
         if (!session.danmaku.smartMaskEnabled || maskUrl.isNullOrBlank()) {
-            danmakuMaskLoadJob?.cancel()
-            danmakuMaskLoadJob = null
+            cancelDanmakuMaskLoading()
             if (maskUrl.isNullOrBlank()) {
+                loadedDmMaskCid = -1L
                 binding.danmakuView.setWebMask(null)
             }
             return
         }
         val requestCid = currentCid
+        if (loadedDmMaskCid == requestCid && binding.danmakuView.hasWebMask()) {
+            return
+        }
         val requestToken = autoResumeToken
-        danmakuMaskLoadJob?.cancel()
+        cancelDanmakuMaskLoading()
         danmakuMaskLoadJob =
             lifecycleScope.launch {
                 val mask = DanmakuWebMaskParser.downloadAndParse(maskUrl, fps = fps)
                 if (requestToken == autoResumeToken && currentCid == requestCid && session.danmaku.smartMaskEnabled) {
+                    loadedDmMaskCid = if (mask != null) requestCid else -1L
                     binding.danmakuView.setWebMask(mask)
                 }
             }
@@ -3617,7 +3668,7 @@ class PlayerActivity : BaseActivity() {
             )
         }
 
-        val loadGeneration = danmakuLoadGeneration
+        val loadGeneration = ++danmakuLoadGeneration
         val requestPositionMs = positionMs
         val requestCid = cid
         val requestSegments = toLoad.toList()
@@ -3670,16 +3721,20 @@ class PlayerActivity : BaseActivity() {
                         }
                         danmakuLoadingSegments.removeAll(requestSegments)
                         danmakuLoadedSegments.addAll(loaded)
-                        if (1 in requestSegments && 1 !in loaded && danmakuSeg1RetryCount < 2) {
+                        val curPosNow = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                        val curSegNow = (curPosNow / danmakuSegmentSizeMs.coerceAtLeast(1)).toInt() + 1
+                        if (1 in requestSegments && 1 !in loaded && curSegNow == 1 && danmakuSeg1RetryCount < 2) {
                             danmakuSeg1RetryCount++
                             val retryAttempt = danmakuSeg1RetryCount
                             danmakuSeg1RetryJob?.cancel()
                             danmakuSeg1RetryJob =
                                 lifecycleScope.launch {
                                     delay(2_000L * retryAttempt)
-                                    if (loadGeneration == danmakuLoadGeneration && currentCid == requestCid && !danmakuLoadedSegments.contains(1)) {
+                                    val posLater = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                                    val segLater = (posLater / danmakuSegmentSizeMs.coerceAtLeast(1)).toInt() + 1
+                                    if (loadGeneration == danmakuLoadGeneration && currentCid == requestCid && segLater == 1 && !danmakuLoadedSegments.contains(1)) {
                                         AppLog.i("Player", "retrying danmaku seg=1 attempt=$retryAttempt cid=$requestCid")
-                                        requestDanmakuSegmentsForPosition(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, immediate = true)
+                                        requestDanmakuSegmentsForPosition(posLater, immediate = true)
                                     }
                                 }
                         }
@@ -3902,6 +3957,7 @@ class PlayerActivity : BaseActivity() {
         const val EXTRA_AID = "aid"
         const val EXTRA_SEASON_ID = "season_id"
         const val EXTRA_START_POSITION_MS = "start_position_ms"
+        const val EXTRA_EXPLICIT_START_POSITION = "explicit_start_position"
         const val EXTRA_PLAYLIST_TOKEN = "playlist_token"
         const val EXTRA_PLAYLIST_INDEX = "playlist_index"
         internal const val EXTRA_ENGINE_SWITCH_RESUME_POSITION_MS = "engine_switch_resume_position_ms"

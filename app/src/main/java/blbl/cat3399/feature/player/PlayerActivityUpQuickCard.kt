@@ -135,6 +135,7 @@ internal class PlayerUpQuickCardController(
             return
         }
         if (!BiliClient.cookies.hasSessData()) {
+            (activity as? PlayerActivity)?.prepareTransientPlaybackExit()
             activity.startActivity(Intent(activity, QrLoginActivity::class.java))
             AppToast.show(activity, "登录后才能关注")
             return

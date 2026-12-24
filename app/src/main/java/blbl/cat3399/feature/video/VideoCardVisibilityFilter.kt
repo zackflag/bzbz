@@ -98,8 +98,9 @@ data class ContentFilterRules(
             listOf(
                 "#竖屏",
                 "#shorts",
-                "竖屏",
-                "story",
+                "#story",
+                "竖屏视频",
+                "竖屏版",
             )
 
         fun fromPrefs(prefs: AppPrefs): ContentFilterRules =
@@ -112,11 +113,39 @@ data class ContentFilterRules(
                 blockSponsored = prefs.contentFilterBlockSponsored,
             )
 
-        private fun parseTokens(raw: String): List<String> =
-            raw.split(',', '，', '\n', '\r', ';', '；')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
+        internal fun parseTokens(raw: String): List<String> {
+            val out = ArrayList<String>()
+            val current = StringBuilder()
+            var inRegex = false
+            var escaped = false
+            for (ch in raw) {
+                if (escaped) {
+                    current.append(ch)
+                    escaped = false
+                    continue
+                }
+                if (inRegex && ch == '\\') {
+                    current.append(ch)
+                    escaped = true
+                    continue
+                }
+                if (ch == '/' && (inRegex || current.toString().isBlank())) {
+                    inRegex = !inRegex
+                    current.append(ch)
+                    continue
+                }
+                if (!inRegex && (ch == ',' || ch == '，' || ch == '\n' || ch == '\r' || ch == ';' || ch == '；')) {
+                    val tok = current.toString().trim()
+                    if (tok.isNotEmpty()) out.add(tok)
+                    current.setLength(0)
+                } else {
+                    current.append(ch)
+                }
+            }
+            val tail = current.toString().trim()
+            if (tail.isNotEmpty()) out.add(tail)
+            return out.distinct()
+        }
 
         internal fun isLikelySponsoredOrPromoted(card: VideoCard): Boolean {
             if (card.isChargingArc) return true
@@ -203,6 +232,13 @@ object VideoCardVisibilityFilter {
         if (stableKey.isBlank()) return
         synchronized(hiddenStableKeys) {
             hiddenStableKeys.add(stableKey)
+        }
+    }
+
+    fun unhide(stableKey: String) {
+        if (stableKey.isBlank()) return
+        synchronized(hiddenStableKeys) {
+            hiddenStableKeys.remove(stableKey)
         }
     }
 

@@ -198,7 +198,11 @@ internal class WebVideoMapper(
         val chapters = parseViewPoints(data.optJSONArray("view_points"))
         val dmMask = data.optJSONObject("dm_mask")
         val dmMaskUrl =
-            dmMask?.optString("mask_url", "")?.trim()?.takeIf { it.isNotBlank() }
+            if (dmMask != null && !dmMask.isNull("mask_url")) {
+                dmMask.optString("mask_url", "").trim().takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
         val dmMaskFps = dmMask?.optInt("fps", 15)?.takeIf { it > 0 } ?: 15
         return VideoPlayerInfo(
             source = source,

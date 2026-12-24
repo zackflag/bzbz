@@ -386,6 +386,12 @@ class SettingsInteractionHandler(
                 },
             ) {
                 evictNetworkConnections()
+                val currentPrefs = BiliClient.prefs
+                if (currentPrefs.biliCastReceiverEnabled) {
+                    BiliCastReceiver.startAsync(activity.applicationContext, currentPrefs.biliCastDeviceName)
+                } else {
+                    BiliCastReceiver.stop()
+                }
                 AppToast.showLong(activity, if (parsed.includesCredentials) "已导入配置与登录状态，正在重启…" else "已导入配置，正在重启…")
                 restartToMain()
             }
@@ -716,15 +722,25 @@ class SettingsInteractionHandler(
             SettingId.CloudConfigSync -> showCloudConfigSyncDialog(entry.id)
             SettingId.BiliCastReceiverEnabled -> {
                 val next = !prefs.biliCastReceiverEnabled
-                prefs.biliCastReceiverEnabled = next
                 if (next) {
-                    BiliCastReceiver.start(activity.applicationContext, prefs.biliCastDeviceName)
-                    AppToast.show(activity, "投屏接收器已启动：${BiliCastReceiver.statusSummary()}")
+                    AppToast.show(activity, "正在启动投屏接收器…")
+                    BiliCastReceiver.startAsync(activity.applicationContext, prefs.biliCastDeviceName) { started, summary ->
+                        if (activity.isFinishing || activity.isDestroyed) return@startAsync
+                        if (started) {
+                            prefs.biliCastReceiverEnabled = true
+                            AppToast.show(activity, "投屏接收器已启动：$summary")
+                        } else {
+                            prefs.biliCastReceiverEnabled = false
+                            AppToast.show(activity, "投屏接收器启动失败，请检查端口占用或网络状态")
+                        }
+                        renderer.refreshSection(entry.id)
+                    }
                 } else {
+                    prefs.biliCastReceiverEnabled = false
                     BiliCastReceiver.stop()
                     AppToast.show(activity, "已关闭投屏接收器")
+                    renderer.refreshSection(entry.id)
                 }
-                renderer.refreshSection(entry.id)
             }
             SettingId.BiliCastDeviceName -> {
                 AppPopup.input(
@@ -749,9 +765,10 @@ class SettingsInteractionHandler(
             SettingId.ContentFilterKeywords -> {
                 AppPopup.input(
                     context = activity,
-                    title = "标题屏蔽词（逗号分隔，支持 /正则/）",
+                    title = "标题屏蔽词（逗号或换行分隔，支持 /正则/）",
                     initial = prefs.contentFilterKeywords,
                     hint = "例如：带货,抽奖,/广告|营销/",
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                     minLines = 2,
                     positiveText = "保存",
                     negativeText = "取消",
@@ -772,9 +789,10 @@ class SettingsInteractionHandler(
             SettingId.ContentFilterBlockedUps -> {
                 AppPopup.input(
                     context = activity,
-                    title = "屏蔽 UP 主名单（昵称或 UID，逗号分隔）",
+                    title = "屏蔽 UP 主名单（昵称或 UID，逗号或换行分隔）",
                     initial = prefs.contentFilterBlockedUps,
                     hint = "例如：某UP主,12345678",
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                     minLines = 2,
                     positiveText = "保存",
                     negativeText = "取消",
@@ -3156,27 +3174,26 @@ class SettingsInteractionHandler(
         val isWebDav = prefs.cloudSyncMode == AppPrefs.CLOUD_SYNC_MODE_WEBDAV
         val modeLabel = if (isWebDav) "WebDAV" else "自建服务器 (${prefs.updateServerBaseUrl})"
         val items =
-            listOf(
-                "立即上传配置到云端",
-                "立即从云端拉取并应用配置",
-                "同步方式：$modeLabel",
-                "配置槽位名称：${prefs.cloudSyncProfile}",
-                if (isWebDav) {
-                    "WebDAV 地址：${prefs.webDavUrl.ifBlank { "未配置" }}"
-                } else {
-                    "自建同步令牌/密码：${if (prefs.cloudSyncToken.isBlank()) "未配置" else "已配置"}"
-                },
-                if (isWebDav) {
-                    "WebDAV 账号密码：${if (prefs.webDavUsername.isBlank()) "未配置" else prefs.webDavUsername}"
-                } else {
-                    "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}"
-                },
-            ).let { base ->
-                if (isWebDav) {
-                    base + "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}"
-                } else {
-                    base
-                }
+            if (isWebDav) {
+                listOf(
+                    "立即上传配置到云端",
+                    "立即从云端拉取并应用配置",
+                    "同步方式：$modeLabel",
+                    "配置槽位名称：${prefs.cloudSyncProfile}",
+                    "WebDAV 地址：${prefs.webDavUrl.ifBlank { "未配置" }}",
+                    "WebDAV 用户名：${prefs.webDavUsername.ifBlank { "未配置" }}",
+                    "WebDAV 密码：${if (prefs.webDavPassword.isBlank()) "未配置" else "已配置"}",
+                    "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}",
+                )
+            } else {
+                listOf(
+                    "立即上传配置到云端",
+                    "立即从云端拉取并应用配置",
+                    "同步方式：$modeLabel",
+                    "配置槽位名称：${prefs.cloudSyncProfile}",
+                    "自建同步令牌/密码：${if (prefs.cloudSyncToken.isBlank()) "未配置" else "已配置"}",
+                    "是否包含登录凭据：${if (prefs.cloudSyncIncludeCredentials) "开（含账号 Cookie）" else "关（仅配置）"}",
+                )
             }
 
         AppPopup.singleChoice(
@@ -3211,9 +3228,9 @@ class SettingsInteractionHandler(
                 which == 4 && !isWebDav -> {
                     AppPopup.input(
                         context = activity,
-                        title = "自建同步令牌/密码（与管理后台密码一致）",
-                        initial = prefs.cloudSyncToken,
-                        hint = "填写服务器管理密码或 BZBZ_SYNC_TOKEN",
+                        title = "自建同步令牌/密码（见 sync_token.txt 或后台密码）",
+                        initial = "",
+                        hint = "填写新的同步令牌或密码",
                         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
                         positiveText = "保存",
                         negativeText = "取消",
@@ -3241,25 +3258,28 @@ class SettingsInteractionHandler(
                 which == 5 && isWebDav -> {
                     AppPopup.input(
                         context = activity,
-                        title = "WebDAV 账号（格式：用户名:密码）",
-                        initial =
-                            if (prefs.webDavUsername.isNotBlank()) {
-                                "${prefs.webDavUsername}:${prefs.webDavPassword}"
-                            } else {
-                                ""
-                            },
-                        hint = "username:password",
+                        title = "WebDAV 用户名",
+                        initial = prefs.webDavUsername,
+                        hint = "例如：admin",
                         positiveText = "保存",
                         negativeText = "取消",
                         onPositive = { text ->
-                            val idx = text.indexOf(':')
-                            if (idx > 0) {
-                                prefs.webDavUsername = text.substring(0, idx).trim()
-                                prefs.webDavPassword = text.substring(idx + 1)
-                            } else {
-                                prefs.webDavUsername = text.trim()
-                                prefs.webDavPassword = ""
-                            }
+                            prefs.webDavUsername = text.trim()
+                            showCloudConfigSyncDialog(focusId)
+                        },
+                    )
+                }
+                which == 6 && isWebDav -> {
+                    AppPopup.input(
+                        context = activity,
+                        title = "WebDAV 密码",
+                        initial = "",
+                        hint = "填写新的 WebDAV 密码",
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                        positiveText = "保存",
+                        negativeText = "取消",
+                        onPositive = { text ->
+                            prefs.webDavPassword = text
                             showCloudConfigSyncDialog(focusId)
                         },
                     )
@@ -3273,35 +3293,32 @@ class SettingsInteractionHandler(
     }
 
     private fun executeCloudSyncUpload(focusId: SettingId) {
-        AppToast.show(activity, "正在上传配置到云端…")
-        activity.lifecycleScope.launch {
-            try {
-                val res = ConfigCloudSync.uploadCurrentConfig()
+        if (!ensureConfigTransferIdle()) return
+        configTransferJob =
+            launchIoJob(
+                startToast = "正在上传配置到云端…",
+                failureLogMessage = "cloud sync upload failed",
+                failureToastPrefix = "上传配置失败",
+                work = { ConfigCloudSync.uploadCurrentConfig() },
+            ) { res ->
                 AppToast.showLong(activity, "已上传至 ${res.endpointLabel}（${SettingsText.formatBytes(res.bytes.toLong())}）")
                 renderer.refreshSection(focusId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                AppLog.w("Settings", "cloud sync upload failed", t)
-                AppToast.showLong(activity, t.message ?: "上传配置失败")
             }
-        }
     }
 
     private fun executeCloudSyncDownload(focusId: SettingId) {
-        AppToast.show(activity, "正在从云端拉取配置…")
-        activity.lifecycleScope.launch {
-            try {
-                val res = ConfigCloudSync.downloadAndApplyConfig()
-                AppToast.showLong(activity, "已从 ${res.endpointLabel} 同步配置并生效")
+        if (!ensureConfigTransferIdle()) return
+        configTransferJob =
+            launchIoJob(
+                startToast = "正在从云端拉取配置…",
+                failureLogMessage = "cloud sync download failed",
+                failureToastPrefix = "拉取配置失败",
+                work = { ConfigCloudSync.downloadBackup() },
+            ) { downloaded ->
+                BiliClient.prefs.cloudSyncLastTimeMs = System.currentTimeMillis()
                 renderer.refreshSection(focusId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                AppLog.w("Settings", "cloud sync download failed", t)
-                AppToast.showLong(activity, t.message ?: "拉取配置失败")
+                showImportConfigConfirmDialog(downloaded.parsed)
             }
-        }
     }
 
     private fun showUpdateServerBaseUrlDialog(sectionIndex: Int, focusId: SettingId) {

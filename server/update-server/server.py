@@ -77,7 +77,8 @@ class UpdateRepository:
 
         self.session_secret = self._load_or_create_secret()
         self.admin_password = self._resolve_admin_password()
-        self.sync_token = os.environ.get("BZBZ_SYNC_TOKEN", "").strip() or self.admin_password
+        self.sync_token_path = data_dir / "sync_token.txt"
+        self.sync_token = self._resolve_sync_token()
         self._versions = self._load_metadata()
 
     def _clean_stale_tmp(self) -> None:
@@ -116,6 +117,23 @@ class UpdateRepository:
         except OSError:
             pass
         print(f"[INFO] Generated initial admin password saved in {self.password_path}: {generated}", flush=True)
+        return generated
+
+    def _resolve_sync_token(self) -> str:
+        env_tok = os.environ.get("BZBZ_SYNC_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        if self.sync_token_path.exists():
+            saved = self.sync_token_path.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        generated = secrets.token_urlsafe(18)
+        self.sync_token_path.write_text(generated + "\n", encoding="utf-8")
+        try:
+            os.chmod(self.sync_token_path, 0o600)
+        except OSError:
+            pass
+        print(f"[INFO] Generated dedicated config sync token saved in {self.sync_token_path}: {generated}", flush=True)
         return generated
 
     def _load_metadata(self) -> list[dict[str, Any]]:
@@ -278,8 +296,14 @@ class UpdateRepository:
             parsed = json.loads(raw_bytes.decode("utf-8-sig"))
         except Exception as exc:
             raise ValueError("配置内容不是有效的 JSON") from exc
-        if not isinstance(parsed, dict) or parsed.get("kind") != "blbl_config_backup":
-            raise ValueError("不是有效的 bzbz 配置文件")
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("kind") != "blbl_config_backup"
+            or parsed.get("schema") != 2
+            or not isinstance(parsed.get("config"), dict)
+            or not isinstance(parsed["config"].get("prefs"), dict)
+        ):
+            raise ValueError("不是有效的 bzbz v2 配置文件")
 
         safe_profile = sanitize_profile(profile)
         target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
@@ -287,9 +311,21 @@ class UpdateRepository:
             raise ValueError("非法配置名称")
         now_ms = int(time.time() * 1000)
         with self._lock:
-            tmp = target.with_suffix(".json.tmp")
-            tmp.write_bytes(raw_bytes)
-            tmp.replace(target)
+            tmp = target.with_suffix(f".{secrets.token_hex(6)}.tmp")
+            try:
+                tmp.write_bytes(raw_bytes)
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                tmp.replace(target)
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
         return {
             "ok": True,
             "profile": safe_profile,
@@ -300,12 +336,17 @@ class UpdateRepository:
     def load_config_sync(self, profile: str) -> Optional[tuple[bytes, int]]:
         safe_profile = sanitize_profile(profile)
         target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
-        if target.parent != self.config_sync_dir.resolve() or not target.is_file():
+        if target.parent != self.config_sync_dir.resolve():
             return None
         with self._lock:
-            data = target.read_bytes()
-            mtime_ms = int(target.stat().st_mtime * 1000)
-            return data, mtime_ms
+            if not target.is_file():
+                return None
+            try:
+                data = target.read_bytes()
+                mtime_ms = int(target.stat().st_mtime * 1000)
+                return data, mtime_ms
+            except FileNotFoundError:
+                return None
 
     def sign_session(self, expires_at: int) -> str:
         payload = str(expires_at).encode("ascii")
@@ -331,6 +372,17 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
     public_base_url: str = ""
 
     server_version = "BzbzUpdateServer/1.0"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _safe_compare_secret(a: str, b: str) -> bool:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
     def log_message(self, format: str, *args: Any) -> None:
         ts = datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
@@ -383,15 +435,18 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "").strip()
         if auth.startswith("Bearer "):
             token = auth[len("Bearer ") :].strip()
-            if hmac.compare_digest(token, self.repo.admin_password):
+            if token and self._safe_compare_secret(token, self.repo.admin_password):
                 return True
         cookie_header = self.headers.get("Cookie", "")
         if cookie_header:
-            c = SimpleCookie()
-            c.load(cookie_header)
-            morsel = c.get(SESSION_COOKIE_NAME)
-            if morsel and self.repo.verify_session(morsel.value):
-                return True
+            try:
+                c = SimpleCookie()
+                c.load(cookie_header)
+                morsel = c.get(SESSION_COOKIE_NAME)
+                if morsel and self.repo.verify_session(morsel.value):
+                    return True
+            except Exception:
+                pass
         return False
 
     def _is_sync_authenticated(self) -> bool:
@@ -399,14 +454,17 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
             return True
         sync_hdr = self.headers.get("X-Sync-Token", "").strip()
         if sync_hdr and (
-            hmac.compare_digest(sync_hdr, self.repo.sync_token)
-            or hmac.compare_digest(sync_hdr, self.repo.admin_password)
+            self._safe_compare_secret(sync_hdr, self.repo.sync_token)
+            or self._safe_compare_secret(sync_hdr, self.repo.admin_password)
         ):
             return True
         auth = self.headers.get("Authorization", "").strip()
         if auth.startswith("Bearer "):
             token = auth[len("Bearer ") :].strip()
-            if token and hmac.compare_digest(token, self.repo.sync_token):
+            if token and (
+                self._safe_compare_secret(token, self.repo.sync_token)
+                or self._safe_compare_secret(token, self.repo.admin_password)
+            ):
                 return True
         return False
 
@@ -505,7 +563,7 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请求格式错误"})
                 return
             password = str(body.get("password") or "")
-            if not hmac.compare_digest(password, self.repo.admin_password):
+            if not self._safe_compare_secret(password, self.repo.admin_password):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "密码错误"})
                 return
             exp = int(time.time()) + SESSION_TTL_SECONDS
@@ -540,12 +598,24 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "缺少 Content-Length"})
             return
         content_length = int(content_length_raw)
-        if content_length <= 0 or content_length > MAX_CONFIG_SYNC_BYTES:
+        if content_length <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "配置内容不能为空"})
+            return
+        if content_length > MAX_CONFIG_SYNC_BYTES:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "配置大小超出 4 MiB 限制"})
             return
         qs = parse_qs(parsed.query)
         profile = (qs.get("profile") or ["default"])[0]
-        raw_bytes = self.rfile.read(content_length)
+        chunks: list[bytes] = []
+        remaining = content_length
+        while remaining > 0:
+            chunk = self.rfile.read(min(64 * 1024, remaining))
+            if not chunk:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传流提前中断"})
+                return
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
         try:
             result = self.repo.save_config_sync(profile=profile, raw_bytes=raw_bytes)
             self._send_json(HTTPStatus.OK, result)

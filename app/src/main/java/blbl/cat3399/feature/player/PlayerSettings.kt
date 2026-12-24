@@ -454,6 +454,8 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
                     binding.danmakuView.setSmartMaskEnabled(enabled)
                     if (enabled) {
                         ensureDanmakuWebMaskLoaded(currentDmMaskUrl, currentDmMaskFps)
+                    } else {
+                        cancelDanmakuMaskLoading()
                     }
                 },
             )
@@ -759,8 +761,10 @@ private fun PlayerActivity.restartForEngineSwitch(picked: PlayerEngineKind) {
 private fun PlayerActivity.restartPlayerActivityWithSession(nextSession: PlayerSessionSettings) {
     val engine = player ?: return
 
+    suppressAutoPipOnce = true
     val resumePosMs = engine.currentPosition.coerceAtLeast(0L)
     val resumePlayWhenReady = engine.playWhenReady
+    engine.pause()
     val sessionJson = nextSession.toEngineSwitchJsonString()
 
     val restart =

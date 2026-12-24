@@ -28,7 +28,7 @@ class BlblApp : Application() {
         AppLog.i("BlblApp", "onCreate")
         BiliClient.init(this)
         if (BiliClient.prefs.biliCastReceiverEnabled) {
-            runCatching { BiliCastReceiver.start(this, BiliClient.prefs.biliCastDeviceName) }
+            runCatching { BiliCastReceiver.startAsync(this, BiliClient.prefs.biliCastDeviceName) }
                 .onFailure { AppLog.w("BlblApp", "BiliCastReceiver start failed", it) }
         }
         appScope.launch {

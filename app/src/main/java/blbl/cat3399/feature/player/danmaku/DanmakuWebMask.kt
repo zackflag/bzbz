@@ -12,17 +12,14 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 import kotlin.math.max
+import kotlin.math.roundToLong
 
 /**
- * Bilibili official `.webmask` parser & lightweight lazy-decompressing frame provider.
- *
- * Binary layout:
- * - Header (16 bytes): `"MASK"` (4B), version (int32 BE), reserved (4B), segmentCount (int32 BE)
- * - Index table (`segmentCount * 16` bytes): `[timeMs: int64 BE, offset: int64 BE]`
- * - Segment payloads: gzip-compressed blobs containing 16-byte header + concatenated
- *   `data:image/svg+xml;base64,...` SVG frames with `<path d="..." />`.
+ * Bilibili official `.webmask` parser & non-blocking background-decoding frame provider.
  */
 class DanmakuWebMask internal constructor(
     private val rawBytes: ByteArray,
@@ -32,23 +29,60 @@ class DanmakuWebMask internal constructor(
 ) {
     data class MaskFrame(
         val timeMs: Long,
+        val viewBoxMinX: Float,
+        val viewBoxMinY: Float,
         val viewBoxWidth: Float,
         val viewBoxHeight: Float,
         val pathDataList: List<String>,
+        val useEvenOdd: Boolean,
+        val keepInside: Boolean,
     )
 
     private val segmentCache =
-        object : LinkedHashMap<Int, List<MaskFrame>>(4, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<MaskFrame>>?): Boolean = size > 3
+        object : LinkedHashMap<Int, List<MaskFrame>>(5, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<MaskFrame>>?): Boolean = size > 4
         }
+    private val decodingSegments = ConcurrentHashMap.newKeySet<Int>()
+    @Volatile private var onSegmentDecodedListener: (() -> Unit)? = null
 
     val segmentCount: Int get() = segmentTimesMs.size
 
+    fun setOnSegmentDecodedListener(listener: (() -> Unit)?) {
+        onSegmentDecodedListener = listener
+    }
+
+    /**
+     * Non-blocking O(1) frame lookup safe for `View.onDraw()`.
+     * Triggers async background decoding for cache misses and next-segment prefetch.
+     */
     fun frameAt(positionMs: Long): MaskFrame? {
         if (segmentTimesMs.isEmpty() || positionMs < 0L) return null
         val segIdx = findSegmentIndex(positionMs)
         if (segIdx < 0) return null
-        val frames = getOrDecodeSegment(segIdx)
+
+        // Prefetch next segment ahead of boundary to avoid mid-playback misses.
+        if (segIdx + 1 < segmentTimesMs.size) {
+            scheduleDecodeAsync(segIdx + 1)
+        }
+
+        val cached = synchronized(segmentCache) { segmentCache[segIdx] }
+        if (cached == null) {
+            scheduleDecodeAsync(segIdx)
+            return null
+        }
+        return pickFrame(cached, positionMs)
+    }
+
+    /** Synchronous decode helper intended for unit tests. */
+    internal fun frameAtBlocking(positionMs: Long): MaskFrame? {
+        if (segmentTimesMs.isEmpty() || positionMs < 0L) return null
+        val segIdx = findSegmentIndex(positionMs)
+        if (segIdx < 0) return null
+        val frames = decodeSegmentSync(segIdx)
+        return pickFrame(frames, positionMs)
+    }
+
+    private fun pickFrame(frames: List<MaskFrame>, positionMs: Long): MaskFrame? {
         if (frames.isEmpty()) return null
         var lo = 0
         var hi = frames.lastIndex
@@ -81,7 +115,21 @@ class DanmakuWebMask internal constructor(
         return best
     }
 
-    private fun getOrDecodeSegment(segIdx: Int): List<MaskFrame> {
+    private fun scheduleDecodeAsync(segIdx: Int) {
+        val alreadyCached = synchronized(segmentCache) { segmentCache.containsKey(segIdx) }
+        if (alreadyCached) return
+        if (!decodingSegments.add(segIdx)) return
+        decodeExecutor.execute {
+            try {
+                decodeSegmentSync(segIdx)
+                onSegmentDecodedListener?.invoke()
+            } finally {
+                decodingSegments.remove(segIdx)
+            }
+        }
+    }
+
+    private fun decodeSegmentSync(segIdx: Int): List<MaskFrame> {
         synchronized(segmentCache) {
             segmentCache[segIdx]?.let { return it }
         }
@@ -90,10 +138,10 @@ class DanmakuWebMask internal constructor(
         if (start < 0 || end <= start || end > rawBytes.size) return emptyList()
         val segStartMs = segmentTimesMs[segIdx]
         val segEndMs =
-            if (segIdx + 1 < segmentTimesMs.size) {
-                segmentTimesMs[segIdx + 1]
-            } else {
-                segStartMs + 10_000L
+            when {
+                segIdx + 1 < segmentTimesMs.size -> segmentTimesMs[segIdx + 1]
+                segIdx > 0 -> segStartMs + max(1_000L, segmentTimesMs[segIdx] - segmentTimesMs[segIdx - 1])
+                else -> segStartMs + 10_000L
             }
         val decoded =
             runCatching {
@@ -109,6 +157,13 @@ class DanmakuWebMask internal constructor(
             segmentCache[segIdx] = decoded
         }
         return decoded
+    }
+
+    companion object {
+        private val decodeExecutor =
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "bzbz-webmask-dec").apply { isDaemon = true }
+            }
     }
 }
 
@@ -260,16 +315,12 @@ object DanmakuWebMaskParser {
         if (rawSvgs.isEmpty()) return emptyList()
 
         val durationMs = max(1_000L, segmentEndMs - segmentStartMs)
-        val stepMs =
-            if (rawSvgs.size > 1) {
-                (durationMs.toDouble() / rawSvgs.size.toDouble()).toLong().coerceAtLeast((1000 / fps.coerceIn(1, 60)).toLong())
-            } else {
-                durationMs
-            }
+        val stepDouble = durationMs.toDouble() / rawSvgs.size.toDouble()
 
         val frames = ArrayList<DanmakuWebMask.MaskFrame>(rawSvgs.size)
         for (idx in rawSvgs.indices) {
-            val frame = parseSvgFrame(rawSvgs[idx], timeMs = segmentStartMs + idx * stepMs) ?: continue
+            val ts = segmentStartMs + (idx * stepDouble).roundToLong()
+            val frame = parseSvgFrame(rawSvgs[idx], timeMs = ts) ?: continue
             frames.add(frame)
         }
         return frames
@@ -285,21 +336,37 @@ object DanmakuWebMaskParser {
                 .toList()
         if (paths.isEmpty()) return null
 
+        var minX = 0f
+        var minY = 0f
         var vbW = 1920f
         var vbH = 1080f
         val vb = VIEWBOX_REGEX.find(svg)
         if (vb != null) {
+            minX = vb.groupValues[1].toFloatOrNull() ?: 0f
+            minY = vb.groupValues[2].toFloatOrNull() ?: 0f
             vbW = vb.groupValues[3].toFloatOrNull()?.takeIf { it > 0f } ?: vbW
             vbH = vb.groupValues[4].toFloatOrNull()?.takeIf { it > 0f } ?: vbH
         } else {
             WIDTH_REGEX.find(svg)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { it > 0f }?.let { vbW = it }
             HEIGHT_REGEX.find(svg)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { it > 0f }?.let { vbH = it }
         }
+        val useEvenOdd = svg.contains("evenodd", ignoreCase = true)
+        // Official Bilibili CSS mask-image SVGs fill the visible (non-person) region in white/evenodd (DST_IN);
+        // simple subject-cutout SVGs without evenodd or white fill erase the subject directly (DST_OUT).
+        val keepInside =
+            useEvenOdd ||
+                svg.contains("fill=\"#fff", ignoreCase = true) ||
+                svg.contains("fill='#fff", ignoreCase = true) ||
+                svg.contains("fill=\"white\"", ignoreCase = true)
         return DanmakuWebMask.MaskFrame(
             timeMs = timeMs,
+            viewBoxMinX = minX,
+            viewBoxMinY = minY,
             viewBoxWidth = vbW,
             viewBoxHeight = vbH,
             pathDataList = paths,
+            useEvenOdd = useEvenOdd,
+            keepInside = keepInside,
         )
     }
 
@@ -387,14 +454,17 @@ internal object SvgPathToAndroidPath {
             val start = i
             if (i < len && (pathData[i] == '-' || pathData[i] == '+')) i++
             var sawDot = false
+            var sawExp = false
             while (i < len) {
                 val c = pathData[i]
                 if (c in '0'..'9') {
                     i++
-                } else if (c == '.' && !sawDot) {
+                } else if (c == '.' && !sawDot && !sawExp) {
                     sawDot = true
                     i++
-                } else if (c == 'e' || c == 'E') {
+                } else if ((c == 'e' || c == 'E') && !sawExp && i > start) {
+                    sawExp = true
+                    sawDot = true
                     i++
                     if (i < len && (pathData[i] == '-' || pathData[i] == '+')) i++
                 } else {
@@ -411,12 +481,14 @@ internal object SvgPathToAndroidPath {
         while (i < len) {
             skipSep()
             if (i >= len) break
+            val iterStart = i
             val ch = pathData[i]
             if (ch.isLetter()) {
                 cmd = ch
                 i++
             } else if (cmd == 0.toChar()) {
-                break
+                i++
+                continue
             }
 
             when (cmd) {
@@ -578,17 +650,44 @@ internal object SvgPathToAndroidPath {
                     }
                 }
 
+                'A', 'a' -> {
+                    while (hasNumber()) {
+                        nextFloat() // rx
+                        nextFloat() // ry
+                        nextFloat() // xAxisRotation
+                        nextFloat() // largeArcFlag
+                        nextFloat() // sweepFlag
+                        val x = nextFloat()
+                        val y = nextFloat()
+                        if (cmd == 'a') {
+                            curX += x
+                            curY += y
+                        } else {
+                            curX = x
+                            curY = y
+                        }
+                        out.lineTo(sx(curX), sy(curY))
+                    }
+                    lastCmd = cmd
+                }
+
                 'Z', 'z' -> {
                     out.close()
                     curX = startX
                     curY = startY
                     lastCmd = cmd
+                    cmd = 0.toChar()
                 }
 
                 else -> {
-                    // Skip unrecognized command arguments safely.
                     while (hasNumber()) nextFloat()
+                    cmd = 0.toChar()
                 }
+            }
+
+            // Absolute progress guarantee: never spin infinitely on malformed characters or stray tokens.
+            if (i == iterStart) {
+                i++
             }
         }
     }

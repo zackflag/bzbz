@@ -262,6 +262,9 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     currentHighEnergyCurve = null
     currentPlayableIsHdrOrDolby = false
     currentDmMaskUrl = null
+    cancelDanmakuMaskLoading()
+    aiSummaryJob?.cancel()
+    aiSummaryJob = null
     binding.danmakuView.setWebMask(null)
     resetDisplayFrameRateIfModified()
     binding.seekProgress.clearChapters()

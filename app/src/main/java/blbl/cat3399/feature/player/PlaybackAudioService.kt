@@ -28,7 +28,11 @@ class PlaybackAudioService : Service() {
             return START_NOT_STICKY
         }
         val title = intent?.getStringExtra(EXTRA_TITLE)?.trim().takeUnless { it.isNullOrBlank() } ?: "bzbz 正在播放"
-        val notification = buildNotification(title)
+        val bvid = intent?.getStringExtra(EXTRA_BVID).orEmpty()
+        val cid = intent?.getLongExtra(EXTRA_CID, -1L) ?: -1L
+        val aid = intent?.getLongExtra(EXTRA_AID, -1L) ?: -1L
+        val epId = intent?.getLongExtra(EXTRA_EP_ID, -1L) ?: -1L
+        val notification = buildNotification(title = title, bvid = bvid, cid = cid, aid = aid, epId = epId)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -62,11 +66,21 @@ class PlaybackAudioService : Service() {
         }
     }
 
-    private fun buildNotification(title: String): Notification {
+    private fun buildNotification(
+        title: String,
+        bvid: String,
+        cid: Long,
+        aid: Long,
+        epId: Long,
+    ): Notification {
         ensureChannel()
         val resumeIntent =
             Intent(this, PlayerActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (bvid.isNotBlank()) putExtra(PlayerActivity.EXTRA_BVID, bvid)
+                if (cid > 0L) putExtra(PlayerActivity.EXTRA_CID, cid)
+                if (aid > 0L) putExtra(PlayerActivity.EXTRA_AID, aid)
+                if (epId > 0L) putExtra(PlayerActivity.EXTRA_EP_ID, epId)
             }
         val pendingFlags =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -109,12 +123,27 @@ class PlaybackAudioService : Service() {
         private const val ACTION_START = "blbl.cat3399.action.BG_AUDIO_START"
         private const val ACTION_STOP = "blbl.cat3399.action.BG_AUDIO_STOP"
         private const val EXTRA_TITLE = "title"
+        private const val EXTRA_BVID = "bvid"
+        private const val EXTRA_CID = "cid"
+        private const val EXTRA_AID = "aid"
+        private const val EXTRA_EP_ID = "ep_id"
 
-        fun start(context: Context, title: String?) {
+        fun start(
+            context: Context,
+            title: String?,
+            bvid: String? = null,
+            cid: Long? = null,
+            aid: Long? = null,
+            epId: Long? = null,
+        ) {
             val intent =
                 Intent(context, PlaybackAudioService::class.java).apply {
                     action = ACTION_START
                     putExtra(EXTRA_TITLE, title.orEmpty())
+                    if (!bvid.isNullOrBlank()) putExtra(EXTRA_BVID, bvid)
+                    cid?.takeIf { it > 0L }?.let { putExtra(EXTRA_CID, it) }
+                    aid?.takeIf { it > 0L }?.let { putExtra(EXTRA_AID, it) }
+                    epId?.takeIf { it > 0L }?.let { putExtra(EXTRA_EP_ID, it) }
                 }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

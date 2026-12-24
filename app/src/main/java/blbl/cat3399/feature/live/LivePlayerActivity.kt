@@ -36,6 +36,9 @@ import blbl.cat3399.BuildConfig
 import blbl.cat3399.R
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.api.BiliApiException
+import blbl.cat3399.core.cast.BiliCastPlaybackBridge
+import blbl.cat3399.core.cast.BiliCastPlaybackState
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.Danmaku
 import blbl.cat3399.core.model.LiveSuperChat
@@ -202,7 +205,40 @@ class LivePlayerActivity : BaseActivity() {
     private var liveDanmakuBaseUptimeMs: Long = 0L
     private var liveDanmakuLastAppendMs: Int = Int.MIN_VALUE
     private val liveDanmakuHistory = ArrayDeque<String>(205)
+    private val liveHistoryTimeFormat = java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
     private var temporarySuperChatPreviewStarted = false
+    @Volatile private var cachedLiveCastState: BiliCastPlaybackState = BiliCastPlaybackState()
+
+    private fun updateLiveCastStateSnapshot() {
+        cachedLiveCastState =
+            BiliCastPlaybackState(
+                isPlaying = player?.isPlaying == true,
+                positionMs = 0L,
+                durationMs = 0L,
+                title = roomTitle,
+            )
+    }
+
+    private val liveCastBridge =
+        object : BiliCastPlaybackBridge {
+            override fun currentState(): BiliCastPlaybackState = cachedLiveCastState
+
+            override fun onCastPlay() {
+                player?.play()
+                updateLiveCastStateSnapshot()
+            }
+
+            override fun onCastPause() {
+                player?.pause()
+                updateLiveCastStateSnapshot()
+            }
+
+            override fun onCastStop() {
+                finish()
+            }
+
+            override fun onCastSeekTo(positionMs: Long) = Unit
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -245,8 +281,8 @@ class LivePlayerActivity : BaseActivity() {
         session =
             LiveSession(
                 engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
-                targetQn = remembered?.targetQn ?: 0,
-                lineOrder = remembered?.lineOrder ?: 1,
+                targetQn = remembered?.targetQn?.takeIf { it > 0 } ?: LIVE_QN_ORIGINAL,
+                lineOrder = remembered?.lineOrder?.takeIf { it >= 1 } ?: 1,
                 highBitrateEnabled = prefs.liveHighBitrateEnabled,
                 danmaku = DanmakuSessionSettings(
                     enabled = prefs.danmakuEnabled,
@@ -390,6 +426,7 @@ class LivePlayerActivity : BaseActivity() {
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     updatePlayPauseIcon(isPlaying)
+                    updateLiveCastStateSnapshot()
                     noteUserInteraction()
                 }
 
@@ -428,6 +465,7 @@ class LivePlayerActivity : BaseActivity() {
             val willShow = binding.settingsPanel.visibility != View.VISIBLE
             setControlsVisible(true)
             if (willShow) {
+                refreshSettings()
                 settingsPanelReturnFocus.capture(currentFocus)
                 binding.settingsPanel.visibility = View.VISIBLE
                 onTouchOverlayStateChanged()
@@ -493,6 +531,12 @@ class LivePlayerActivity : BaseActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        BiliCastReceiver.registerPlaybackBridge(liveCastBridge)
+        updateLiveCastStateSnapshot()
+    }
+
     override fun onPause() {
         if (!isFinishing && !isChangingConfigurations && transientPlaybackResumeRequested == null) {
             prepareTransientPlaybackExit()
@@ -543,12 +587,14 @@ class LivePlayerActivity : BaseActivity() {
     }
 
     override fun onStop() {
+        BiliCastReceiver.unregisterPlaybackBridge(liveCastBridge)
         touchController?.onStop()
         clearLiveCustomShortcutPending()
         super.onStop()
     }
 
     override fun onDestroy() {
+        BiliCastReceiver.unregisterPlaybackBridge(liveCastBridge)
         val t0 = SystemClock.elapsedRealtime()
         AppLog.i("LivePlayer", "activity:onDestroy:start")
         transientPlaybackResumeRequested = null
@@ -1717,6 +1763,12 @@ class LivePlayerActivity : BaseActivity() {
                 onSuperChat = { ev ->
                     runOnUiThread(
                         Runnable {
+                            val ts = liveHistoryTimeFormat.format(java.util.Date())
+                            val msg = ev.message.trim()
+                            if (msg.isNotEmpty()) {
+                                if (liveDanmakuHistory.size >= 200) liveDanmakuHistory.removeFirst()
+                                liveDanmakuHistory.addLast("$ts  [SC ¥${ev.price}] ${ev.userName}: $msg")
+                            }
                             superChatOverlay.submit(ev)
                         },
                     )
@@ -1760,7 +1812,7 @@ class LivePlayerActivity : BaseActivity() {
 
     private fun appendLiveDanmakuEvents(events: List<LiveMessageClient.LiveDanmakuEvent>) {
         if (events.isEmpty()) return
-        val timeText = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+        val timeText = liveHistoryTimeFormat.format(java.util.Date())
         for (ev in events) {
             val clean = ev.text.trim()
             if (clean.isNotEmpty()) {
@@ -1933,7 +1985,11 @@ class LivePlayerActivity : BaseActivity() {
         ) { which, _ ->
             val picked = optionsAvailable.getOrNull(which) ?: return@singleChoice
             session = session.copy(targetQn = picked, lineOrder = 1, originFailCount = 0)
-            LiveRoomPreferenceStore.save(BiliClient.prefs, roomId, targetQn = picked, lineOrder = 1)
+            val memRoomId = realRoomId.takeIf { it > 0L } ?: roomId
+            LiveRoomPreferenceStore.save(BiliClient.prefs, memRoomId, targetQn = picked, lineOrder = 1)
+            if (memRoomId != roomId) {
+                LiveRoomPreferenceStore.save(BiliClient.prefs, roomId, targetQn = picked, lineOrder = 1)
+            }
             resetPlaybackRecoveryState()
             refreshSettings()
             restartLoadAndPlay(initial = false)
@@ -1966,12 +2022,17 @@ class LivePlayerActivity : BaseActivity() {
                     // User explicitly chooses an origin line: allow retrying origin mode.
                     session.copy(lineOrder = picked.order, originFailCount = 0)
                 }
+            val effectiveQn = session.targetQn.takeIf { it > 0 } ?: play.currentQn.takeIf { it > 0 } ?: LIVE_QN_ORIGINAL
+            val memRoomId = realRoomId.takeIf { it > 0L } ?: roomId
             LiveRoomPreferenceStore.save(
                 BiliClient.prefs,
-                roomId,
-                targetQn = session.targetQn,
+                memRoomId,
+                targetQn = effectiveQn,
                 lineOrder = picked.order,
             )
+            if (memRoomId != roomId) {
+                LiveRoomPreferenceStore.save(BiliClient.prefs, roomId, targetQn = effectiveQn, lineOrder = picked.order)
+            }
             resetPlaybackRecoveryState()
             refreshSettings()
             restartLoadAndPlay(initial = false)

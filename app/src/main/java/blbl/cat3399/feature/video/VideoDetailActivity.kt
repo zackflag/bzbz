@@ -118,6 +118,7 @@ class VideoDetailActivity : BaseActivity() {
     private var commentsPopupHandle: PopupHandle? = null
     private var commentsPopupController: VideoCommentsPanelController? = null
     private var commentsPopupImageViewerController: VideoCommentImageViewerController? = null
+    private var aiSummaryJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -357,39 +358,63 @@ class VideoDetailActivity : BaseActivity() {
             AppToast.show(this, "当前视频信息尚未加载完成，请稍后重试")
             return
         }
+        if (aiSummaryJob?.isActive == true) return
         AppToast.show(this, "正在获取 AI 视频总结…")
-        lifecycleScope.launch {
-            try {
-                val summary = AiSummaryApi.fetch(bvid = safeBvid, cid = safeCid, upMid = ownerMid)
-                if (isFinishing || isDestroyed) return@launch
-                if (!summary.hasContent) {
-                    AppToast.show(this@VideoDetailActivity, AiSummaryApi.emptyReasonText(summary))
-                    return@launch
-                }
-                val rows = AiSummaryApi.buildDisplayRows(summary)
-                AppPopup.singleChoice(
-                    context = this@VideoDetailActivity,
-                    title = "AI 视频总结（点击时间点直接播放）",
-                    items = rows.map { it.label },
-                    checkedIndex = 0,
-                ) { which, _ ->
-                    val tsMs = rows.getOrNull(which)?.timestampMs ?: return@singleChoice
-                    startActivity(
-                        Intent(this@VideoDetailActivity, PlayerActivity::class.java)
-                            .putExtra(PlayerActivity.EXTRA_BVID, safeBvid)
-                            .putExtra(PlayerActivity.EXTRA_CID, safeCid)
-                            .apply { aid?.takeIf { it > 0L }?.let { putExtra(PlayerActivity.EXTRA_AID, it) } }
-                            .putExtra(PlayerActivity.EXTRA_START_POSITION_MS, tsMs),
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                if (!isFinishing && !isDestroyed) {
-                    AppToast.show(this@VideoDetailActivity, "获取 AI 总结失败：${t.message ?: "请稍后重试"}")
+        aiSummaryJob =
+            lifecycleScope.launch {
+                try {
+                    val summary = AiSummaryApi.fetch(bvid = safeBvid, cid = safeCid, upMid = ownerMid)
+                    if (isFinishing || isDestroyed) return@launch
+                    if (!summary.hasContent) {
+                        AppToast.show(this@VideoDetailActivity, AiSummaryApi.emptyReasonText(summary))
+                        return@launch
+                    }
+                    val rows = AiSummaryApi.buildDisplayRows(summary)
+                    if (rows.size == 1 && rows[0].timestampMs == null) {
+                        AppPopup.message(
+                            context = this@VideoDetailActivity,
+                            title = "AI 视频总结",
+                            message = rows[0].fullText ?: rows[0].label,
+                            positiveText = "关闭",
+                        )
+                        return@launch
+                    }
+                    AppPopup.singleChoice(
+                        context = this@VideoDetailActivity,
+                        title = "AI 视频总结（点击时间点直接播放）",
+                        items = rows.map { it.label },
+                        checkedIndex = 0,
+                    ) { which, _ ->
+                        val row = rows.getOrNull(which) ?: return@singleChoice
+                        val tsMs = row.timestampMs
+                        if (tsMs == null) {
+                            AppPopup.message(
+                                context = this@VideoDetailActivity,
+                                title = "AI 视频摘要",
+                                message = row.fullText ?: row.label,
+                                positiveText = "关闭",
+                            )
+                            return@singleChoice
+                        }
+                        startActivity(
+                            Intent(this@VideoDetailActivity, PlayerActivity::class.java)
+                                .putExtra(PlayerActivity.EXTRA_BVID, safeBvid)
+                                .putExtra(PlayerActivity.EXTRA_CID, safeCid)
+                                .apply { aid?.takeIf { it > 0L }?.let { putExtra(PlayerActivity.EXTRA_AID, it) } }
+                                .putExtra(PlayerActivity.EXTRA_START_POSITION_MS, tsMs)
+                                .putExtra(PlayerActivity.EXTRA_EXPLICIT_START_POSITION, true),
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed) {
+                        AppToast.show(this@VideoDetailActivity, "获取 AI 总结失败：${t.message ?: "请稍后重试"}")
+                    }
+                } finally {
+                    aiSummaryJob = null
                 }
             }
-        }
     }
 
     private fun smoothScrollHeaderToTop() {

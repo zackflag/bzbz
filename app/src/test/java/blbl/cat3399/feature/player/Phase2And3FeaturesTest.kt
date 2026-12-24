@@ -4,6 +4,7 @@ import blbl.cat3399.core.api.AiSummaryApi
 import blbl.cat3399.core.api.VideoAiSummary
 import blbl.cat3399.core.api.VideoAiSummaryOutline
 import blbl.cat3399.core.api.VideoAiSummaryPoint
+import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.cast.BiliCastTarget
 import blbl.cat3399.core.cast.BiliCastUriParser
 import blbl.cat3399.core.model.Danmaku
@@ -149,13 +150,13 @@ class Phase2And3FeaturesTest {
         assertNotNull(mask)
         assertEquals(1, mask!!.segmentCount)
 
-        val frame0 = mask.frameAt(100L)
+        val frame0 = mask.frameAtBlocking(100L)
         assertNotNull(frame0)
         assertEquals(640f, frame0!!.viewBoxWidth, 0.01f)
         assertEquals(360f, frame0.viewBoxHeight, 0.01f)
         assertEquals(listOf("M10 10 L100 10 L100 100 Z"), frame0.pathDataList)
 
-        val frame1 = mask.frameAt(6_000L)
+        val frame1 = mask.frameAtBlocking(6_000L)
         assertNotNull(frame1)
         assertEquals(listOf("M20 20 L200 20 L200 200 Z"), frame1!!.pathDataList)
     }
@@ -239,5 +240,72 @@ class Phase2And3FeaturesTest {
         assertFalse(parsed.containsKey(100L))
         assertEquals(400, parsed[200L]?.targetQn)
         assertEquals(3, parsed[300L]?.lineOrder)
+    }
+
+    @Test
+    fun audit_regressions_cast_parser_content_filter_danmaku_and_webdav() {
+        // 1. ContentFilter: "History"/"Toy Story" not blocked by blockVertical; regex quantifier comma preserved
+        val rules =
+            ContentFilterRules(
+                enabled = true,
+                rawKeywords = "/广告{1,3}/, 抽奖",
+                blockVertical = true,
+            )
+        assertFalse(rules.matches(sampleCard("BV1", "World History Documentary")))
+        assertFalse(rules.matches(sampleCard("BV2", "Toy Story 4K Review")))
+        assertTrue(rules.matches(sampleCard("BV3", "全程广告广告无尿点")))
+        assertTrue(rules.matches(sampleCard("BV4", "街头随拍 #shorts")))
+
+        // 2. DanmakuDuplicateMerger: keeps modes distinct, trims text, preserves high-like attr
+        val merged =
+            DanmakuDuplicateMerger.merge(
+                listOf(
+                    Danmaku(timeMs = 1_000, mode = 1, text = " 666 ", color = 0xFFFFFF, fontSize = 25, weight = 1, attr = 0),
+                    Danmaku(timeMs = 1_500, mode = 1, text = "666", color = 0xFFFFFF, fontSize = 25, weight = 2, attr = 4),
+                    Danmaku(timeMs = 2_000, mode = 5, text = "666", color = 0xFFFFFF, fontSize = 25, weight = 3, attr = 0),
+                ),
+            )
+        assertEquals(2, merged.size)
+        assertEquals("666 ×2", merged[0].text)
+        assertEquals(4, merged[0].attr)
+        assertEquals(5, merged[1].mode)
+
+        // 3. WebMask: evenodd & white CSS mask selects DST_IN (keepInside=true) + viewBox minX/minY
+        val evenOddFrame =
+            DanmakuWebMaskParser.parseSvgFrame(
+                "<svg viewBox=\"10 20 640 360\"><path fill=\"#ffffff\" fill-rule=\"evenodd\" d=\"M0 0 H640 V360 H0 Z\"/></svg>",
+                timeMs = 500L,
+            )
+        assertNotNull(evenOddFrame)
+        assertTrue(evenOddFrame!!.useEvenOdd)
+        assertTrue(evenOddFrame.keepInside)
+        assertEquals(10f, evenOddFrame.viewBoxMinX, 0.01f)
+        assertEquals(20f, evenOddFrame.viewBoxMinY, 0.01f)
+
+        // 4. BiliCastUriParser: "AV1" never triggers av1; primary VOD beats live mention in metadata; &amp;lt; not double-unescaped
+        assertNull(BiliCastUriParser.parse("https://example.com/demo", metadataXml = "<title>4K AV1 演示</title>"))
+        val vodOverLiveMeta =
+            BiliCastUriParser.parse(
+                rawUri = "https://www.bilibili.com/video/bv1GJ411x7h7",
+                metadataXml = "<desc>关注直播 live.bilibili.com/99999</desc>",
+            )
+        assertTrue(vodOverLiveMeta is BiliCastTarget.Vod)
+        assertEquals("BV1GJ411x7h7", (vodOverLiveMeta as BiliCastTarget.Vod).bvid)
+        assertEquals("&lt;tag&gt;", BiliCastUriParser.unescapeXml("&amp;lt;tag&amp;gt;"))
+
+        // 5. SOAP XML tag extraction & HTTP absolute-URI normalization
+        assertEquals("00:01:30", BiliCastReceiver.extractXmlTag("<TargetPosition>99</TargetPosition><Target>00:01:30</Target>", "Target"))
+        assertEquals("", BiliCastReceiver.extractXmlTag("<CurrentURIMetaData/>", "CurrentURIMetaData"))
+        assertEquals("/avtransport/control", BiliCastReceiver.normalizeHttpTargetPath("http://192.168.1.5:48181/avtransport/control?x=1"))
+
+        // 6. WebDAV URL preserves query params cleanly
+        assertEquals(
+            "https://dav.example.com/bzbz/bzbz-config-tv.json?token=1",
+            ConfigCloudSync.buildWebDavFileUrl("https://dav.example.com/bzbz/?token=1", "tv"),
+        )
+
+        // 7. AiSummaryApi non-zero resultCode treated as empty
+        val failedSummary = VideoAiSummary(resultCode = 1, resultType = 0, summary = "ignored", outlines = emptyList())
+        assertFalse(failedSummary.hasContent)
     }
 }
