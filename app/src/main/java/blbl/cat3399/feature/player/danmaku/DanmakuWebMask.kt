@@ -11,6 +11,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -36,13 +37,36 @@ class DanmakuWebMask internal constructor(
         val pathDataList: List<String>,
         val useEvenOdd: Boolean,
         val keepInside: Boolean,
-    )
+    ) {
+        @Volatile
+        var compiledPath: Path? = null
+            internal set
+
+        internal fun compilePathInBackground() {
+            if (compiledPath != null || pathDataList.isEmpty()) return
+            runCatching {
+                val p = Path()
+                p.fillType = if (useEvenOdd) Path.FillType.EVEN_ODD else Path.FillType.WINDING
+                for (d in pathDataList) {
+                    SvgPathToAndroidPath.appendToPath(
+                        pathData = d,
+                        scaleX = 1f,
+                        scaleY = 1f,
+                        offsetX = 0f,
+                        offsetY = 0f,
+                        out = p,
+                    )
+                }
+                compiledPath = p
+            }
+        }
+    }
 
     private val segmentCache =
         object : LinkedHashMap<Int, List<MaskFrame>>(5, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<MaskFrame>>?): Boolean = size > 4
         }
-    private val decodingSegments = ConcurrentHashMap.newKeySet<Int>()
+    private val decodingSegments: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
     @Volatile private var onSegmentDecodedListener: (() -> Unit)? = null
 
     val segmentCount: Int get() = segmentTimesMs.size
@@ -151,7 +175,13 @@ class DanmakuWebMask internal constructor(
                     segmentStartMs = segStartMs,
                     segmentEndMs = segEndMs,
                     fps = fps,
-                )
+                ).also { frames ->
+                    // Pre-compile SVG path data into viewBox-space Android Paths on the background
+                    // decode thread so View.onDraw() only performs a fast native Matrix transform.
+                    for (frame in frames) {
+                        frame.compilePathInBackground()
+                    }
+                }
             }.getOrDefault(emptyList())
         synchronized(segmentCache) {
             segmentCache[segIdx] = decoded
@@ -291,6 +321,7 @@ object DanmakuWebMaskParser {
         return out.toByteArray()
     }
 
+    @Suppress("UNUSED_PARAMETER")
     internal fun parseSegmentPayload(
         decompressed: ByteArray,
         segmentStartMs: Long,
@@ -416,6 +447,94 @@ object DanmakuWebMaskParser {
 }
 
 internal object SvgPathToAndroidPath {
+    private val POW10 =
+        doubleArrayOf(
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+            1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+        )
+
+    internal fun parseFloatNoAlloc(
+        s: String,
+        start: Int,
+        end: Int,
+    ): Float {
+        var idx = start
+        if (idx >= end) return 0f
+        var neg = false
+        when (s[idx]) {
+            '-' -> {
+                neg = true
+                idx++
+            }
+            '+' -> idx++
+        }
+        var mantissa = 0.0
+        var digits = 0
+        while (idx < end) {
+            val d = s[idx] - '0'
+            if (d in 0..9) {
+                mantissa = mantissa * 10.0 + d
+                digits++
+                idx++
+            } else {
+                break
+            }
+        }
+        var fracDigits = 0
+        if (idx < end && s[idx] == '.') {
+            idx++
+            while (idx < end) {
+                val d = s[idx] - '0'
+                if (d in 0..9) {
+                    if (fracDigits < 18) {
+                        mantissa = mantissa * 10.0 + d
+                        fracDigits++
+                    }
+                    digits++
+                    idx++
+                } else {
+                    break
+                }
+            }
+        }
+        if (digits == 0) return 0f
+        var exp = -fracDigits
+        if (idx < end && (s[idx] == 'e' || s[idx] == 'E')) {
+            idx++
+            var expNeg = false
+            if (idx < end) {
+                when (s[idx]) {
+                    '-' -> {
+                        expNeg = true
+                        idx++
+                    }
+                    '+' -> idx++
+                }
+            }
+            var expVal = 0
+            while (idx < end) {
+                val d = s[idx] - '0'
+                if (d in 0..9) {
+                    if (expVal < 1000) expVal = expVal * 10 + d
+                    idx++
+                } else {
+                    break
+                }
+            }
+            exp += if (expNeg) -expVal else expVal
+        }
+        var value =
+            when {
+                exp == 0 -> mantissa
+                exp in 1 until POW10.size -> mantissa * POW10[exp]
+                -exp in 1 until POW10.size -> mantissa / POW10[-exp]
+                else -> mantissa * Math.pow(10.0, exp.toDouble())
+            }
+        if (neg) value = -value
+        val result = value.toFloat()
+        return if (result.isFinite()) result else 0f
+    }
+
     fun appendToPath(
         pathData: String,
         scaleX: Float,
@@ -472,7 +591,7 @@ internal object SvgPathToAndroidPath {
                 }
             }
             if (i == start) return 0f
-            return pathData.substring(start, i).toFloatOrNull() ?: 0f
+            return parseFloatNoAlloc(pathData, start, i)
         }
 
         fun sx(x: Float): Float = offsetX + x * scaleX

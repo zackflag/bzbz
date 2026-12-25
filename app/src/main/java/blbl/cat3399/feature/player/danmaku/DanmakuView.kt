@@ -2,10 +2,12 @@ package blbl.cat3399.feature.player.danmaku
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.os.Build
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -42,12 +44,7 @@ class DanmakuView @JvmOverloads constructor(
     @Volatile private var smartMaskEnabled: Boolean = false
     @Volatile private var backgroundPaused: Boolean = false
     private val maskPath = Path()
-    private val maskKeepPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0xFF000000.toInt()
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        }
+    private val maskMatrix = Matrix()
     private val maskCutoutPaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -210,7 +207,11 @@ class DanmakuView @JvmOverloads constructor(
     fun setBackgroundPaused(paused: Boolean) {
         if (backgroundPaused == paused) return
         backgroundPaused = paused
-        invalidate()
+        if (paused) {
+            player.stop()
+        } else {
+            invalidate()
+        }
     }
 
     fun setSmartMaskEnabled(enabled: Boolean) {
@@ -252,6 +253,7 @@ class DanmakuView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        webMask?.setOnSegmentDecodedListener(null)
         stopPerfLogging()
         player.release()
         debugStats.reset()
@@ -314,16 +316,50 @@ class DanmakuView @JvmOverloads constructor(
                 rebuildMaskPath(activeMaskFrame, width, height)
             }
             if (maskPathNonEmpty) {
-                val saveCount = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
-                player.draw(
-                    canvas = canvas,
-                    rawPositionMs = rawPos,
-                    isPlaying = isPlaying,
-                    playbackSpeed = speed,
-                    config = cfg,
-                )
-                canvas.drawPath(maskPath, if (lastMaskKeepInside) maskKeepPaint else maskCutoutPaint)
-                canvas.restoreToCount(saveCount)
+                if (lastMaskKeepInside) {
+                    // Official Bilibili CSS mask-image format: zero-FBO hardware clipPath on all API 21+.
+                    val saveCount = canvas.save()
+                    canvas.clipPath(maskPath)
+                    player.draw(
+                        canvas = canvas,
+                        rawPositionMs = rawPos,
+                        isPlaying = isPlaying,
+                        playbackSpeed = speed,
+                        config = cfg,
+                    )
+                    canvas.restoreToCount(saveCount)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Subject-cutout mask on API 26+: zero-FBO hardware clipOutPath.
+                    val saveCount = canvas.save()
+                    canvas.clipOutPath(maskPath)
+                    player.draw(
+                        canvas = canvas,
+                        rawPositionMs = rawPos,
+                        isPlaying = isPlaying,
+                        playbackSpeed = speed,
+                        config = cfg,
+                    )
+                    canvas.restoreToCount(saveCount)
+                } else {
+                    // API 21-25 subject-cutout fallback: restrict offscreen saveLayer strictly to danmaku area.
+                    val layerTop = if (invalidateFull) 0f else invalidateTopPx.toFloat().coerceIn(0f, height.toFloat())
+                    val layerBottom =
+                        if (invalidateFull || invalidateBottomPx <= invalidateTopPx) {
+                            height.toFloat()
+                        } else {
+                            invalidateBottomPx.toFloat().coerceIn(layerTop + 1f, height.toFloat())
+                        }
+                    val saveCount = canvas.saveLayer(0f, layerTop, width.toFloat(), layerBottom, null)
+                    player.draw(
+                        canvas = canvas,
+                        rawPositionMs = rawPos,
+                        isPlaying = isPlaying,
+                        playbackSpeed = speed,
+                        config = cfg,
+                    )
+                    canvas.drawPath(maskPath, maskCutoutPaint)
+                    canvas.restoreToCount(saveCount)
+                }
             } else {
                 player.draw(
                     canvas = canvas,
@@ -358,22 +394,30 @@ class DanmakuView @JvmOverloads constructor(
         lastMaskWidth = viewW
         lastMaskHeight = viewH
         lastMaskKeepInside = frame.keepInside
-        maskPath.reset()
-        maskPath.fillType = if (frame.useEvenOdd) Path.FillType.EVEN_ODD else Path.FillType.WINDING
         val vbW = frame.viewBoxWidth.takeIf { it > 0f } ?: viewW.toFloat()
         val vbH = frame.viewBoxHeight.takeIf { it > 0f } ?: viewH.toFloat()
         val scale = minOf(viewW.toFloat() / vbW, viewH.toFloat() / vbH)
         val offsetX = (viewW.toFloat() - vbW * scale) * 0.5f - frame.viewBoxMinX * scale
         val offsetY = (viewH.toFloat() - vbH * scale) * 0.5f - frame.viewBoxMinY * scale
-        for (d in frame.pathDataList) {
-            SvgPathToAndroidPath.appendToPath(
-                pathData = d,
-                scaleX = scale,
-                scaleY = scale,
-                offsetX = offsetX,
-                offsetY = offsetY,
-                out = maskPath,
-            )
+        val precompiled = frame.compiledPath
+        if (precompiled != null) {
+            maskMatrix.setScale(scale, scale)
+            maskMatrix.postTranslate(offsetX, offsetY)
+            precompiled.transform(maskMatrix, maskPath)
+            maskPath.fillType = if (frame.useEvenOdd) Path.FillType.EVEN_ODD else Path.FillType.WINDING
+        } else {
+            maskPath.reset()
+            maskPath.fillType = if (frame.useEvenOdd) Path.FillType.EVEN_ODD else Path.FillType.WINDING
+            for (d in frame.pathDataList) {
+                SvgPathToAndroidPath.appendToPath(
+                    pathData = d,
+                    scaleX = scale,
+                    scaleY = scale,
+                    offsetX = offsetX,
+                    offsetY = offsetY,
+                    out = maskPath,
+                )
+            }
         }
         maskPathNonEmpty = !maskPath.isEmpty
     }

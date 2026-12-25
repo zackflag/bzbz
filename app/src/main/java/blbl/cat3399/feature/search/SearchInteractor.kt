@@ -307,10 +307,22 @@ class SearchInteractor(
                             isRefresh = isRefresh,
                             tabIndexAtStart = tabIndexAtStart,
                             tabAtStart = tabAtStart,
-                            fetch = { page ->
-                                val raw = BiliApi.searchVideo(keyword = keyword, page = page, order = state.currentVideoOrder.apiValue)
-                                val visible = VideoCardVisibilityFilter.filterVisible(raw.items, applyContentRules = true)
-                                raw.copy(items = visible)
+                            fetch = { startPage ->
+                                var curPage = startPage
+                                var lastResult: BiliApi.PagedResult<blbl.cat3399.core.model.VideoCard>? = null
+                                for (attempt in 0 until 5) {
+                                    val raw = BiliApi.searchVideo(keyword = keyword, page = curPage, order = state.currentVideoOrder.apiValue)
+                                    val visible = VideoCardVisibilityFilter.filterVisible(raw.items, applyContentRules = true)
+                                    val effectivePages = if (raw.items.isEmpty()) curPage else raw.pages
+                                    val pageResult = raw.copy(items = visible, page = curPage, pages = effectivePages)
+                                    lastResult = pageResult
+                                    val reachedEnd = raw.items.isEmpty() || (raw.pages > 0 && curPage >= raw.pages)
+                                    if (visible.isNotEmpty() || reachedEnd) {
+                                        break
+                                    }
+                                    curPage++
+                                }
+                                lastResult ?: BiliApi.PagedResult(items = emptyList(), page = startPage, pages = 0, total = 0)
                             },
                             idOf = { it.bvid },
                             loaded = state.loadedBvids,
@@ -434,12 +446,14 @@ class SearchInteractor(
                     fetch(page).also { latestFetched = it }
                 },
                 reduce = { page, res ->
+                    val resolvedPage = res.page.coerceAtLeast(page)
                     val list = res.items
                     if (list.isEmpty()) {
+                        val ended = endReachedOf(resolvedPage, res, emptyList())
                         PagedGridStateMachine.Update(
                             items = emptyList<Item>(),
-                            nextKey = page,
-                            endReached = true,
+                            nextKey = if (ended) resolvedPage else resolvedPage + 1,
+                            endReached = ended,
                         )
                     } else {
                         val seen = HashSet<Id>(list.size)
@@ -451,8 +465,8 @@ class SearchInteractor(
                             }
                         PagedGridStateMachine.Update(
                             items = filtered,
-                            nextKey = page + 1,
-                            endReached = endReachedOf(page, res, filtered),
+                            nextKey = resolvedPage + 1,
+                            endReached = endReachedOf(resolvedPage, res, filtered),
                         )
                     }
                 },

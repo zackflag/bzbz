@@ -126,6 +126,16 @@ class UpdateServerTest(unittest.TestCase):
             (SERVER_DIR / "web" / "index.html").read_text(encoding="utf-8").replace("\r\n", "\n"),
             extract_heredoc("__BZBZ_EOF_WEB_INDEX__"),
         )
+        self.assertNotIn("BZBZ_ADMIN_PASSWORD=", text, "install.sh must not leak admin password in systemd/env")
+        self.assertIn("sync_token.txt", text)
+        server_src = (SERVER_DIR / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn(": {generated}", server_src, "server.py must not print plaintext secrets to stdout")
+
+    def test_web_index_escapes_single_quotes_and_avoids_inline_onclick(self) -> None:
+        html = (SERVER_DIR / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("&#39;", html)
+        self.assertNotIn('onclick="deleteVersion(', html)
+        self.assertNotIn('onclick="editChangelog(', html)
 
     def test_axml_parser_reads_manifest_fields(self) -> None:
         axml = _build_test_axml("blbl.flagz", 10000, "1.0.0")
@@ -197,6 +207,26 @@ class UpdateServerTest(unittest.TestCase):
                     self.assertEqual(206, resp.status)
                     self.assertEqual(apk_bytes[:16], resp.read())
 
+                # PATCH changelog rejects non-string with 400 (not 500)
+                bad_patch = urllib.request.Request(
+                    f"{base}/api/admin/versions/{created['id']}",
+                    data=json.dumps({"changelog": 12345}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PATCH",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(bad_patch)
+                self.assertEqual(400, ctx.exception.code)
+
+                # Malformed Cookie header must not trigger 500
+                bad_cookie_req = urllib.request.Request(
+                    f"{base}/api/admin/session",
+                    headers={"Cookie": 'broken="unclosed; ===; bad'},
+                )
+                with urllib.request.urlopen(bad_cookie_req) as resp:
+                    self.assertEqual(200, resp.status)
+                    self.assertFalse(json.loads(resp.read().decode("utf-8"))["authenticated"])
+
                 # Delete version
                 del_req = urllib.request.Request(f"{base}/api/admin/versions/{created['id']}", method="DELETE")
                 with opener.open(del_req) as resp:
@@ -205,6 +235,132 @@ class UpdateServerTest(unittest.TestCase):
                 with opener.open(f"{base}/api/update/latest?channel=release") as resp:
                     empty_data = json.loads(resp.read().decode("utf-8"))
                 self.assertIsNone(empty_data["latest"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                os.environ.pop("BZBZ_ADMIN_PASSWORD", None)
+
+    def test_cloud_config_sync_auth_validation_and_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            os.environ["BZBZ_ADMIN_PASSWORD"] = "admin-pass-123"
+            os.environ.pop("BZBZ_SYNC_TOKEN", None)
+            srv = create_server(host="127.0.0.1", port=0, data_dir=tmp_dir / "data", public_base_url="")
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                sync_token = (tmp_dir / "data" / "sync_token.txt").read_text(encoding="utf-8").strip()
+                self.assertTrue(len(sync_token) >= 16)
+                self.assertNotEqual("admin-pass-123", sync_token)
+
+                valid_payload = json.dumps(
+                    {
+                        "schema": 2,
+                        "kind": "blbl_config_backup",
+                        "config": {"prefs": {"player_cdn": "cos"}},
+                    }
+                ).encode("utf-8")
+
+                # 1. Missing token -> 401
+                req_no_auth = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    data=valid_payload,
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_no_auth)
+                self.assertEqual(401, ctx.exception.code)
+
+                # 2. Wrong token -> 401
+                req_wrong = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    data=valid_payload,
+                    headers={"Authorization": "Bearer wrong-token"},
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_wrong)
+                self.assertEqual(401, ctx.exception.code)
+
+                # 3. Dedicated sync token must NOT unlock admin endpoints -> 401
+                req_admin_with_sync = urllib.request.Request(
+                    f"{base}/api/admin/versions",
+                    headers={"Authorization": f"Bearer {sync_token}"},
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_admin_with_sync)
+                self.assertEqual(401, ctx.exception.code)
+
+                # 4. Non-ASCII secret comparison on login returns 401, not 500 TypeError
+                req_non_ascii_login = urllib.request.Request(
+                    f"{base}/api/admin/login",
+                    data=json.dumps({"password": "中文密码测试"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_non_ascii_login)
+                self.assertEqual(401, ctx.exception.code)
+
+                # 4. Empty body -> 400
+                req_empty = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    data=b"",
+                    headers={"Authorization": f"Bearer {sync_token}", "Content-Length": "0"},
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_empty)
+                self.assertEqual(400, ctx.exception.code)
+
+                # 5. Invalid schema -> 400
+                req_bad_schema = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    data=json.dumps({"schema": 99, "config": {"prefs": {}}}).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {sync_token}"},
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad_schema)
+                self.assertEqual(400, ctx.exception.code)
+
+                # 6. Valid PUT + GET roundtrip
+                req_put = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    data=valid_payload,
+                    headers={
+                        "Authorization": f"Bearer {sync_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req_put) as resp:
+                    self.assertEqual(200, resp.status)
+                    saved = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(saved["ok"])
+                self.assertEqual("tv_room", saved["profile"])
+
+                req_get = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=tv_room",
+                    headers={"Authorization": f"Bearer {sync_token}"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req_get) as resp:
+                    self.assertEqual(200, resp.status)
+                    self.assertEqual(valid_payload, resp.read())
+
+                # 7. Missing profile -> 404
+                req_missing = urllib.request.Request(
+                    f"{base}/api/v1/sync/config?profile=nonexistent",
+                    headers={"Authorization": f"Bearer {sync_token}"},
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_missing)
+                self.assertEqual(404, ctx.exception.code)
             finally:
                 srv.shutdown()
                 srv.server_close()

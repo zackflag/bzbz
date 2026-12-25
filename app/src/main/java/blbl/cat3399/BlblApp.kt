@@ -10,6 +10,7 @@ import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.WebCookieMaintainer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
@@ -46,8 +47,7 @@ class BlblApp : Application() {
         lateinit var instance: BlblApp
             private set
 
-        fun launchIo(block: suspend CoroutineScope.() -> Unit) {
+        fun launchIo(block: suspend CoroutineScope.() -> Unit): Job =
             instance.appScope.launch(block = block)
-        }
     }
 }

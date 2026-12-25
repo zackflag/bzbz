@@ -313,7 +313,7 @@ internal fun PlayerActivity.maybeStartAutoNextAfterEndedCountdown() {
         return
     }
 
-    if (isAutoNextUiBlocked()) {
+    if (isAutoNextUiBlocked() && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
         pauseAutoNextAfterEnded(reason = "ui_blocked")
         return
     }
@@ -357,7 +357,7 @@ internal fun PlayerActivity.maybeStartAutoNextAfterEndedCountdown() {
                 clearAutoNextState(reason = "ended_mode", resetUserCancellation = false)
                 return@launch
             }
-            if (isAutoNextUiBlocked()) {
+            if (isAutoNextUiBlocked() && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                 pauseAutoNextAfterEnded(reason = "ui_blocked_fire")
                 return@launch
             }

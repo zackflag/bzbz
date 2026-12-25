@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.3.2 (2026-12-25)
+
+1. 修复投屏接收器（BiliCast / DLNA）在 `v1.3.1` 引入的线程池死锁、`chunked` 整数溢出 OOM、`Content-Length` 溢出截断、无 `#` 的 `SOAPAction` 回退，以及异步启停与 SSDP 线程代际竞态问题
+2. 全面优化播放与列表流畅度：修复多连接下载 Seek 孤儿分块与 4 线程锁死、剔除慢速 PCDN/MCDN 防止队头阻塞、消除每块双份 1 MB GC 抖动并支持慢块切换与首块 5 秒快速回退；将智能防挡弹幕蒙版改为后台预编译 `Path` + 零分配浮点解析 + 零 `saveLayer` 硬件 `clipPath`/`clipOutPath`；独立 `imageOkHttp` 连接池与 32 MiB 磁盘缓存、支持滑动回收取消在途封面下载及档位防闪烁复用；消除切集 AFR 双黑屏与无缝 DASH 主线程 MPD 写盘
+3. 修复 Android 5–6（API 21–23）多处 `NoSuchMethodError` 崩溃（`ConcurrentHashMap.newKeySet`/`computeIfAbsent`、`Math.floorMod`）、视频卡片 API 26 边距属性忽略及更新安装包 `EACCES` 权限问题
+4. 修复「后台听视频」前台服务在 Android 8–12 快速切前后台竞态崩溃、透明弹窗/后台播错/UI 遮挡播完/睡眠定时导致常驻通知卡死、后台弹幕 `Choreographer` 空转，以及搜索内容过滤空页续翻、撤销不感兴趣 4 秒内二次标记失效、切内核误删播放列表、直播短号记忆回退、备份导入嵌套账号校验、片头片尾时间单位一致判定与更新器主线程解析 APK 卡顿问题
+5. 安全与运维加固：同步 `server/update-server/install.sh` 内嵌最新 `server.py`/`web/index.html`（补齐云同步与安全加固），修复 Web 管理后台单引号 XSS 注入、移除 systemd 明文密码环境变量、停止日志打印明文密钥、修复 `_write_private_bytes` 异常重复 close fd、`PATCH` 非字符串校验及「清理缓存」误删在线图片缓存目录问题
+
 ## 1.3.1 (2026-12-25)
 
 1. 修复投屏接收器（BiliCast / DLNA）在 ExoPlayer 播放中跨线程访问崩溃、Android 5–6 `putIfAbsent` 崩溃、Wi-Fi 缺少 `MulticastLock` 导致无法被发现、局域网多设备 UDN 冲突、番剧 `ep/ss` 投屏失败、`AV1` 误识别为 `av1`、SOAP XML 边界/转义/分块传输及直播间缺少播控桥接问题

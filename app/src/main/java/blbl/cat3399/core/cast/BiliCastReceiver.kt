@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 sealed interface BiliCastTarget {
@@ -209,6 +210,7 @@ object BiliCastReceiver {
     private const val MAX_HTTP_BODY_BYTES = 256 * 1024
 
     private val running = AtomicBoolean(false)
+    private val lifecycleGeneration = AtomicLong(0L)
     private val mainHandler: Handler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { Handler(Looper.getMainLooper()) }
     private var appContext: Context? = null
     @Volatile private var friendlyName: String = "bzbz TV"
@@ -222,6 +224,10 @@ object BiliCastReceiver {
     @Volatile private var multicastSocket: MulticastSocket? = null
     @Volatile private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile private var workerPool: ExecutorService? = null
+    @Volatile private var httpAcceptThread: Thread? = null
+    @Volatile private var ssdpLoopThread: Thread? = null
+    @Volatile internal var testLaunchTargetHook: ((BiliCastTarget) -> Unit)? = null
+    @Volatile internal var testMainDispatchHook: ((() -> Unit) -> Unit)? = null
 
     private val SANITIZE_SOAP_ACTION_REGEX = Regex("[^A-Za-z0-9_]")
     private val VPN_OR_CELLULAR_PREFIXES = listOf("tun", "tap", "ppp", "wg", "rmnet", "ccmni", "pdp", "dummy")
@@ -251,11 +257,15 @@ object BiliCastReceiver {
         onResult: ((started: Boolean, summary: String) -> Unit)? = null,
     ) {
         val appCtx = context.applicationContext
+        val gen = lifecycleGeneration.incrementAndGet()
         BlblApp.launchIo {
-            val ok = startBlocking(appCtx, deviceName)
+            val ok = startBlocking(appCtx, deviceName, expectedGeneration = gen)
             val summary = statusSummary()
             if (onResult != null) {
-                mainHandler.post { onResult(ok, summary) }
+                dispatchMain {
+                    if (lifecycleGeneration.get() != gen) return@dispatchMain
+                    onResult(ok, summary)
+                }
             }
         }
     }
@@ -264,7 +274,11 @@ object BiliCastReceiver {
     internal fun startBlocking(
         context: Context,
         deviceName: String = "bzbz TV",
+        expectedGeneration: Long? = null,
     ): Boolean {
+        if (expectedGeneration != null && lifecycleGeneration.get() != expectedGeneration) {
+            return false
+        }
         appContext = context.applicationContext
         friendlyName = deviceName.trim().ifBlank { "bzbz TV" }
         val deviceSeed = runCatching { BiliClient.prefs.deviceUuid }.getOrNull().orEmpty().ifBlank { UUID.randomUUID().toString() }
@@ -275,7 +289,7 @@ object BiliCastReceiver {
             runCatching { ServerSocket(DEFAULT_HTTP_PORT) }.getOrNull()
                 ?: runCatching { ServerSocket(0) }.getOrNull()
         if (httpSocket == null) {
-            AppLog.w(TAG, "failed to bind HTTP cast port")
+            runCatching { AppLog.w(TAG, "failed to bind HTTP cast port") }
             return false
         }
         serverSocket = httpSocket
@@ -285,23 +299,68 @@ object BiliCastReceiver {
 
         acquireMulticastLock(context.applicationContext)
 
-        val pool =
-            ThreadPoolExecutor(
-                2,
-                8,
-                30L,
-                TimeUnit.SECONDS,
-                ArrayBlockingQueue(32),
-                { r -> Thread(r, "bzbz-cast").apply { isDaemon = true } },
-            ).apply {
-                allowCoreThreadTimeOut(true)
+        val activeGen = expectedGeneration ?: lifecycleGeneration.get()
+        workerPool = createWorkerPool()
+        httpAcceptThread = startHttpAcceptThread(httpSocket)
+        ssdpLoopThread =
+            Thread({ runSsdpLoop(activeGen) }, "bzbz-cast-ssdp").apply {
+                isDaemon = true
+                start()
             }
-        workerPool = pool
-
-        pool.execute { runHttpLoop(httpSocket) }
-        pool.execute { runSsdpLoop() }
-        AppLog.i(TAG, "started name=$friendlyName port=$boundPort ip=${cachedLanIp.orEmpty()} udn=$udnUuid")
+        runCatching { AppLog.i(TAG, "started name=$friendlyName port=$boundPort ip=${cachedLanIp.orEmpty()} udn=$udnUuid") }
         return true
+    }
+
+    @Synchronized
+    internal fun startHttpServerForTest(
+        port: Int = 0,
+        deviceName: String = "bzbz TV",
+    ): Int {
+        stop()
+        lifecycleGeneration.incrementAndGet()
+        friendlyName = deviceName.trim().ifBlank { "bzbz TV" }
+        udnUuid = UUID.nameUUIDFromBytes("bzbz-bilicast-test:$friendlyName".toByteArray(Charsets.UTF_8)).toString()
+        val httpSocket = ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))
+        serverSocket = httpSocket
+        boundPort = httpSocket.localPort
+        cachedLanIp = "127.0.0.1"
+        running.set(true)
+        workerPool = createWorkerPool()
+        httpAcceptThread = startHttpAcceptThread(httpSocket)
+        return boundPort
+    }
+
+    private fun createWorkerPool(): ExecutorService =
+        ThreadPoolExecutor(
+            2,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(32),
+            { r -> Thread(r, "bzbz-cast-http-worker").apply { isDaemon = true } },
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+
+    private sealed interface ChunkedReadResult {
+        data class Ok(val bytes: ByteArray) : ChunkedReadResult
+        data object BadRequest : ChunkedReadResult
+        data object PayloadTooLarge : ChunkedReadResult
+    }
+
+    private fun startHttpAcceptThread(httpSocket: ServerSocket): Thread =
+        Thread({ runHttpLoop(httpSocket) }, "bzbz-cast-http-accept").apply {
+            isDaemon = true
+            start()
+        }
+
+    private fun dispatchMain(block: () -> Unit) {
+        val hook = testMainDispatchHook
+        if (hook != null) {
+            hook(block)
+        } else {
+            mainHandler.post(block)
+        }
     }
 
     @Synchronized
@@ -311,6 +370,7 @@ object BiliCastReceiver {
 
     @Synchronized
     fun stop() {
+        lifecycleGeneration.incrementAndGet()
         if (!running.getAndSet(false)) return
         boundPort = 0
         cachedLanIp = null
@@ -318,10 +378,14 @@ object BiliCastReceiver {
         serverSocket = null
         runCatching { multicastSocket?.close() }
         multicastSocket = null
+        runCatching { httpAcceptThread?.interrupt() }
+        httpAcceptThread = null
+        runCatching { ssdpLoopThread?.interrupt() }
+        ssdpLoopThread = null
         releaseMulticastLock()
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
-        AppLog.i(TAG, "stopped")
+        runCatching { AppLog.i(TAG, "stopped") }
     }
 
     private fun acquireMulticastLock(context: Context) {
@@ -394,17 +458,37 @@ object BiliCastReceiver {
                 val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
                 val bodyBytes =
                     if (isChunked) {
-                        readChunkedBody(input) ?: run {
-                            writeHttpResponse(s, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
-                            return@runCatching
+                        when (val chunked = readChunkedBody(input)) {
+                            is ChunkedReadResult.Ok -> chunked.bytes
+                            ChunkedReadResult.BadRequest -> {
+                                writeHttpResponse(s, "400 Bad Request", "text/plain; charset=utf-8", "Invalid Chunked Encoding")
+                                return@runCatching
+                            }
+                            ChunkedReadResult.PayloadTooLarge -> {
+                                writeHttpResponse(s, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
+                                return@runCatching
+                            }
                         }
                     } else {
-                        val contentLengthRaw = headers["content-length"]?.toIntOrNull() ?: 0
-                        if (contentLengthRaw > MAX_HTTP_BODY_BYTES) {
+                        val contentLengthHeader = headers["content-length"]?.trim()
+                        val contentLengthLong =
+                            if (contentLengthHeader.isNullOrEmpty()) {
+                                0L
+                            } else {
+                                contentLengthHeader.toLongOrNull() ?: run {
+                                    writeHttpResponse(s, "400 Bad Request", "text/plain; charset=utf-8", "Invalid Content-Length")
+                                    return@runCatching
+                                }
+                            }
+                        if (contentLengthLong < 0L) {
+                            writeHttpResponse(s, "400 Bad Request", "text/plain; charset=utf-8", "Invalid Content-Length")
+                            return@runCatching
+                        }
+                        if (contentLengthLong > MAX_HTTP_BODY_BYTES) {
                             writeHttpResponse(s, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large")
                             return@runCatching
                         }
-                        val contentLength = contentLengthRaw.coerceAtLeast(0)
+                        val contentLength = contentLengthLong.toInt()
                         if (contentLength > 0) {
                             val buf = ByteArray(contentLength)
                             var read = 0
@@ -446,7 +530,7 @@ object BiliCastReceiver {
                     )
                 writeHttpResponse(s, status, contentType, respBody)
             }.onFailure { t ->
-                AppLog.w(TAG, "HTTP cast handler failed", t)
+                runCatching { AppLog.w(TAG, "HTTP cast handler failed", t) }
             }
         }
     }
@@ -505,7 +589,7 @@ object BiliCastReceiver {
         soapAction: String,
         body: String,
     ): Triple<String, String, String> {
-        val action = sanitizeSoapAction(soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) })
+        val action = sanitizeSoapAction(soapAction.substringAfter('#', "").ifBlank { extractSoapActionFromBody(body) })
         val state = runCatching { activeBridge?.currentState() }.getOrNull() ?: BiliCastPlaybackState()
         return when (action) {
             "SetAVTransportURI" -> {
@@ -517,17 +601,17 @@ object BiliCastReceiver {
             }
 
             "Play" -> {
-                mainHandler.post { activeBridge?.onCastPlay() }
+                dispatchMain { activeBridge?.onCastPlay() }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", "Play", ""))
             }
 
             "Pause" -> {
-                mainHandler.post { activeBridge?.onCastPause() }
+                dispatchMain { activeBridge?.onCastPause() }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", "Pause", ""))
             }
 
             "Stop" -> {
-                mainHandler.post { activeBridge?.onCastStop() }
+                dispatchMain { activeBridge?.onCastStop() }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", "Stop", ""))
             }
 
@@ -537,7 +621,7 @@ object BiliCastReceiver {
                     val target = extractXmlTag(body, "Target")
                     val targetMs = BiliCastUriParser.parseSoapHmsToMs(target)
                     if (targetMs != null) {
-                        mainHandler.post { activeBridge?.onCastSeekTo(targetMs) }
+                        dispatchMain { activeBridge?.onCastSeekTo(targetMs) }
                     }
                 }
                 Triple("200 OK", "text/xml; charset=utf-8", wrapSoapResponse("AVTransport", "Seek", ""))
@@ -596,7 +680,7 @@ object BiliCastReceiver {
         soapAction: String,
         body: String,
     ): Triple<String, String, String> {
-        val action = sanitizeSoapAction(soapAction.substringAfter('#').ifBlank { extractSoapActionFromBody(body) })
+        val action = sanitizeSoapAction(soapAction.substringAfter('#', "").ifBlank { extractSoapActionFromBody(body) })
         val ctx = appContext
         val am = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         return when (action) {
@@ -653,6 +737,11 @@ object BiliCastReceiver {
     }
 
     private fun launchTarget(target: BiliCastTarget) {
+        val hook = testLaunchTargetHook
+        if (hook != null) {
+            hook(target)
+            return
+        }
         val ctx = appContext ?: return
         when (target) {
             is BiliCastTarget.Vod -> {
@@ -742,7 +831,8 @@ object BiliCastReceiver {
         }
     }
 
-    private fun runSsdpLoop() {
+    private fun runSsdpLoop(generation: Long) {
+        if (!running.get() || lifecycleGeneration.get() != generation) return
         val groupAddr = runCatching { InetAddress.getByName(SSDP_ADDR) }.getOrNull() ?: return
         val sock =
             runCatching {
@@ -758,14 +848,21 @@ object BiliCastReceiver {
                     }
                 }
             }.onFailure { t ->
-                AppLog.w(TAG, "SSDP multicast bind failed (LAN HTTP cast still available)", t)
+                runCatching { AppLog.w(TAG, "SSDP multicast bind failed (LAN HTTP cast still available)", t) }
             }.getOrNull() ?: return
 
+        if (!running.get() || lifecycleGeneration.get() != generation) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                sock.leaveGroup(groupAddr)
+            }
+            runCatching { sock.close() }
+            return
+        }
         multicastSocket = sock
         try {
-            if (!running.get()) return
             val buf = ByteArray(4096)
-            while (running.get() && !sock.isClosed) {
+            while (running.get() && lifecycleGeneration.get() == generation && !sock.isClosed) {
                 try {
                     val packet = DatagramPacket(buf, buf.size)
                     sock.receive(packet)
@@ -797,7 +894,7 @@ object BiliCastReceiver {
                     val respBytes = resp.toByteArray(Charsets.UTF_8)
                     sock.send(DatagramPacket(respBytes, respBytes.size, packet.address, packet.port))
                 } catch (_: Throwable) {
-                    if (!running.get()) break
+                    if (!running.get() || lifecycleGeneration.get() != generation) break
                 }
             }
         } finally {
@@ -913,28 +1010,33 @@ object BiliCastReceiver {
         return null
     }
 
-    private fun readChunkedBody(input: BufferedInputStream): ByteArray? {
+    private fun readChunkedBody(input: BufferedInputStream): ChunkedReadResult {
         val out = ByteArrayOutputStream(2048)
+        val scratch = ByteArray(8192)
         while (true) {
-            val sizeLine = readLineCrlf(input) ?: break
+            val sizeLine = readLineCrlf(input) ?: return ChunkedReadResult.BadRequest
             val sizeHex = sizeLine.substringBefore(';').trim()
-            val chunkSize = sizeHex.toIntOrNull(16) ?: break
-            if (chunkSize <= 0) {
+            if (sizeHex.isEmpty()) return ChunkedReadResult.BadRequest
+            val chunkSizeLong = sizeHex.toLongOrNull(16) ?: return ChunkedReadResult.BadRequest
+            if (chunkSizeLong < 0L) return ChunkedReadResult.BadRequest
+            if (chunkSizeLong == 0L) {
                 readLineCrlf(input)
                 break
             }
-            if (out.size() + chunkSize > MAX_HTTP_BODY_BYTES) return null
-            val buf = ByteArray(chunkSize)
-            var read = 0
-            while (read < chunkSize) {
-                val n = input.read(buf, read, chunkSize - read)
-                if (n <= 0) break
-                read += n
+            val remainingAllowance = (MAX_HTTP_BODY_BYTES - out.size()).toLong()
+            if (chunkSizeLong > MAX_HTTP_BODY_BYTES.toLong() || chunkSizeLong > remainingAllowance) {
+                return ChunkedReadResult.PayloadTooLarge
             }
-            out.write(buf, 0, read)
-            readLineCrlf(input) // trailing CRLF
+            var remaining = chunkSizeLong.toInt()
+            while (remaining > 0) {
+                val n = input.read(scratch, 0, minOf(scratch.size, remaining))
+                if (n <= 0) return ChunkedReadResult.BadRequest
+                out.write(scratch, 0, n)
+                remaining -= n
+            }
+            readLineCrlf(input) ?: return ChunkedReadResult.BadRequest // trailing CRLF
         }
-        return out.toByteArray()
+        return ChunkedReadResult.Ok(out.toByteArray())
     }
 
     private fun readLineCrlf(input: BufferedInputStream): String? {

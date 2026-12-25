@@ -81,6 +81,15 @@ class MultiConnectionDataSourceTest {
             )
         assertEquals(listOf(aliUrl, cosUrl), noPcdn)
 
+        // Even when disablePcdnMcdn=false, multi-connection excludes PCDN/MCDN when clean CDN URLs exist
+        val autoNoPcdn =
+            MultiConnectionPlanner.filterCandidatesForMultiConnection(
+                candidates = listOf(aliUrl, pcdnUrl, cosUrl),
+                preferredNode = VideoCdnNode.AUTO,
+                disablePcdnMcdn = false,
+            )
+        assertEquals(listOf(aliUrl, cosUrl), autoNoPcdn)
+
         val pinnedAli =
             MultiConnectionPlanner.filterCandidatesForMultiConnection(
                 candidates = listOf(aliUrl, cosUrl, pcdnUrl),

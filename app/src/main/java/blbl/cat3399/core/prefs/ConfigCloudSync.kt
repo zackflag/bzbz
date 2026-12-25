@@ -3,6 +3,8 @@ package blbl.cat3399.core.prefs
 import blbl.cat3399.core.account.AccountSessionStore
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.CookieStore
+import blbl.cat3399.core.net.await
+import blbl.cat3399.core.net.ipv4OnlyDns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.CookieJar
@@ -20,13 +22,23 @@ object ConfigCloudSync {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     // Isolated client with NO Bilibili Origin/Referer headers and NO shared Bilibili CookieJar.
-    private val isolatedOkHttp: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        OkHttpClient.Builder()
-            .cookieJar(CookieJar.NO_COOKIES)
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .build()
+    private val isolatedOkHttpLazy =
+        lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            OkHttpClient.Builder()
+                .cookieJar(CookieJar.NO_COOKIES)
+                .dns(ipv4OnlyDns { runCatching { BiliClient.prefs.ipv4OnlyEnabled }.getOrDefault(false) })
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .build()
+        }
+
+    private val isolatedOkHttp: OkHttpClient
+        get() = isolatedOkHttpLazy.value
+
+    fun evictConnections() {
+        if (!isolatedOkHttpLazy.isInitialized()) return
+        runCatching { isolatedOkHttp.connectionPool.evictAll() }
     }
 
     data class SyncResult(
@@ -107,7 +119,7 @@ object ConfigCloudSync {
                     .put(payloadBytes.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
 
-            okHttpClient.newCall(request).execute().use { resp ->
+            okHttpClient.newCall(request).await().use { resp ->
                 if (!resp.isSuccessful) {
                     val detail = resp.body?.string()?.trim()?.take(160).orEmpty()
                     throw IOException(
@@ -148,7 +160,7 @@ object ConfigCloudSync {
                     .build()
 
             val parsed =
-                okHttpClient.newCall(request).execute().use { resp ->
+                okHttpClient.newCall(request).await().use { resp ->
                     if (!resp.isSuccessful) {
                         throw IOException(
                             when (resp.code) {

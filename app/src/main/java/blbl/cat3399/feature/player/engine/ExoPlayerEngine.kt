@@ -18,6 +18,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
@@ -607,11 +608,12 @@ internal class ExoPlayerEngine(
 
         // Attach TransferListener only on the outer MultiConnectionDataSourceFactory to prevent double-counting.
         val rawUpstream = OkHttpDataSource.Factory(client)
+        val failoverState = if (uris.size > 1) CdnFailoverState(kind = kind, candidates = uris) else null
         val fallbackFactory: DataSource.Factory =
-            if (uris.size <= 1) {
+            if (failoverState == null) {
                 rawUpstream
             } else {
-                CdnFailoverDataSourceFactory(upstreamFactory = rawUpstream, state = CdnFailoverState(kind = kind, candidates = uris))
+                CdnFailoverDataSourceFactory(upstreamFactory = rawUpstream, state = failoverState)
             }
         return MultiConnectionDataSourceFactory(
             okHttpClient = client,
@@ -624,16 +626,17 @@ internal class ExoPlayerEngine(
                 )
             },
             disablePcdnProvider = { runCatching { BiliClient.prefs.disablePcdnMcdn }.getOrDefault(false) },
+            failoverState = failoverState,
             transferListener = listener,
         )
     }
 
     private fun resolveExoFrameRateStrategy(): Int {
         val mode = runCatching { BiliClient.prefs.playerAutoFrameRateMode }.getOrDefault(AppPrefs.PLAYER_AUTO_FRAME_RATE_OFF)
+        // Only enable ExoPlayer's seamless surface strategy in SEAMLESS mode; ALWAYS mode
+        // manages display mode switching explicitly via WindowManager.LayoutParams.preferredDisplayModeId.
         return when (mode) {
-            AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS,
-            AppPrefs.PLAYER_AUTO_FRAME_RATE_ALWAYS,
-            -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+            AppPrefs.PLAYER_AUTO_FRAME_RATE_SEAMLESS -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
             else -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
         }
     }
@@ -696,20 +699,19 @@ internal class ExoPlayerEngine(
                 mediaRequestProfile = dash.audioMediaRequestProfile,
             )
 
+        val mpd = DashMpdGenerator.buildAdaptiveOnDemandMpd(dash = dash, durationMs = durationMs)
+        val mpdBytes = mpd.toByteArray(Charsets.UTF_8)
+        val mpdUrl = "https://blbl.local/seamless_dash_${System.identityHashCode(this)}_${++seamlessManifestSeq}.mpd"
+        routeFactories[mpdUrl] = DataSource.Factory { ByteArrayDataSource(mpdBytes) }
         val routedHttpFactory =
             RoutedHttpDataSourceFactory(
                 routeFactories = routeFactories,
                 fallbackFactory = createCdnFactory(DebugStreamKind.MAIN),
             )
         val dataSourceFactory = DefaultDataSource.Factory(appContext, routedHttpFactory)
-        val mpd = DashMpdGenerator.buildAdaptiveOnDemandMpd(dash = dash, durationMs = durationMs)
-        val previousManifest = seamlessManifestFile
-        val nextManifest = File(appContext.cacheDir, "blbl_seamless_dash_${System.identityHashCode(this)}_${++seamlessManifestSeq}.mpd")
-        nextManifest.writeText(mpd, Charsets.UTF_8)
-        seamlessManifestFile = nextManifest
         val item =
             MediaItem.Builder()
-                .setUri(Uri.fromFile(nextManifest))
+                .setUri(Uri.parse(mpdUrl))
                 .setMimeType(MimeTypes.APPLICATION_MPD)
                 .setSubtitleConfigurations(listOfNotNull(subtitle))
                 .build()
@@ -723,9 +725,6 @@ internal class ExoPlayerEngine(
             mediaSource = DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item),
             initialPositionMs = initialPositionMs,
         )
-        if (previousManifest != null && previousManifest != nextManifest) {
-            runCatching { previousManifest.delete() }
-        }
         seamlessQualitySource = true
         seamlessAvailableQns = videos.mapTo(LinkedHashSet()) { it.qn }
         seamlessAvailableTracks = videos.mapTo(LinkedHashSet()) { it.qn to it.codecid }

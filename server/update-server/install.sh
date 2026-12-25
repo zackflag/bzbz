@@ -346,6 +346,7 @@ from apk_manifest import inspect_apk
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 ALLOWED_CHANNELS = {"all", "release", "debug"}
 MAX_UPLOAD_BYTES = int(os.environ.get("BZBZ_MAX_UPLOAD_BYTES", str(300 * 1024 * 1024)))
+MAX_CONFIG_SYNC_BYTES = 4 * 1024 * 1024
 SESSION_COOKIE_NAME = "bzbz_admin_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 
@@ -372,11 +373,17 @@ def sanitize_filename(name: str) -> str:
     return safe
 
 
+def sanitize_profile(name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")[:48]
+    return safe or "default"
+
+
 class UpdateRepository:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.apks_dir = data_dir / "apks"
         self.tmp_dir = data_dir / "tmp"
+        self.config_sync_dir = data_dir / "config_sync"
         self.metadata_path = data_dir / "metadata.json"
         self.secret_path = data_dir / ".session_secret"
         self.password_path = data_dir / "admin_password.txt"
@@ -385,11 +392,39 @@ class UpdateRepository:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.apks_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.config_sync_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.config_sync_dir, 0o700)
+        except OSError:
+            pass
         self._clean_stale_tmp()
 
         self.session_secret = self._load_or_create_secret()
         self.admin_password = self._resolve_admin_password()
+        self.sync_token_path = data_dir / "sync_token.txt"
+        self.sync_token = self._resolve_sync_token()
         self._versions = self._load_metadata()
+
+    @staticmethod
+    def _write_private_bytes(path: Path, data: bytes) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            fh = os.fdopen(fd, "wb")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(data)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     def _clean_stale_tmp(self) -> None:
         for item in self.tmp_dir.iterdir():
@@ -405,11 +440,7 @@ class UpdateRepository:
             if raw:
                 return raw
         secret = secrets.token_hex(32).encode("ascii")
-        self.secret_path.write_bytes(secret)
-        try:
-            os.chmod(self.secret_path, 0o600)
-        except OSError:
-            pass
+        self._write_private_bytes(self.secret_path, secret)
         return secret
 
     def _resolve_admin_password(self) -> str:
@@ -421,12 +452,21 @@ class UpdateRepository:
             if saved:
                 return saved
         generated = secrets.token_urlsafe(12)
-        self.password_path.write_text(generated + "\n", encoding="utf-8")
-        try:
-            os.chmod(self.password_path, 0o600)
-        except OSError:
-            pass
-        print(f"[INFO] Generated initial admin password saved in {self.password_path}: {generated}", flush=True)
+        self._write_private_bytes(self.password_path, (generated + "\n").encode("utf-8"))
+        print(f"[INFO] Generated initial admin password saved in {self.password_path}", flush=True)
+        return generated
+
+    def _resolve_sync_token(self) -> str:
+        env_tok = os.environ.get("BZBZ_SYNC_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        if self.sync_token_path.exists():
+            saved = self.sync_token_path.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        generated = secrets.token_urlsafe(18)
+        self._write_private_bytes(self.sync_token_path, (generated + "\n").encode("utf-8"))
+        print(f"[INFO] Generated dedicated config sync token saved in {self.sync_token_path}", flush=True)
         return generated
 
     def _load_metadata(self) -> list[dict[str, Any]]:
@@ -533,6 +573,8 @@ class UpdateRepository:
             return dict(record)
 
     def update_version(self, version_id: str, changelog: Optional[str] = None) -> Optional[dict[str, Any]]:
+        if changelog is not None and not isinstance(changelog, str):
+            raise ValueError("changelog 必须是字符串")
         with self._lock:
             for item in self._versions:
                 if item.get("id") == version_id:
@@ -582,6 +624,61 @@ class UpdateRepository:
             if changed:
                 self._save_metadata_locked()
 
+    def save_config_sync(self, profile: str, raw_bytes: bytes) -> dict[str, Any]:
+        if not raw_bytes or len(raw_bytes) > MAX_CONFIG_SYNC_BYTES:
+            raise ValueError("配置体积无效或超过 4 MiB 限制")
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+        except Exception as exc:
+            raise ValueError("配置内容不是有效的 JSON") from exc
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("kind") != "blbl_config_backup"
+            or parsed.get("schema") != 2
+            or not isinstance(parsed.get("config"), dict)
+            or not isinstance(parsed["config"].get("prefs"), dict)
+        ):
+            raise ValueError("不是有效的 bzbz v2 配置文件")
+
+        safe_profile = sanitize_profile(profile)
+        target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
+        if target.parent != self.config_sync_dir.resolve():
+            raise ValueError("非法配置名称")
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tmp = target.with_suffix(f".{secrets.token_hex(6)}.tmp")
+            try:
+                self._write_private_bytes(tmp, raw_bytes)
+                tmp.replace(target)
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+        return {
+            "ok": True,
+            "profile": safe_profile,
+            "bytes": len(raw_bytes),
+            "updatedAtMs": now_ms,
+        }
+
+    def load_config_sync(self, profile: str) -> Optional[tuple[bytes, int]]:
+        safe_profile = sanitize_profile(profile)
+        target = (self.config_sync_dir / f"{safe_profile}.json").resolve()
+        if target.parent != self.config_sync_dir.resolve():
+            return None
+        with self._lock:
+            if not target.is_file():
+                return None
+            try:
+                data = target.read_bytes()
+                mtime_ms = int(target.stat().st_mtime * 1000)
+                return data, mtime_ms
+            except FileNotFoundError:
+                return None
+
     def sign_session(self, expires_at: int) -> str:
         payload = str(expires_at).encode("ascii")
         sig = hmac.new(self.session_secret, payload, hashlib.sha256).hexdigest()
@@ -606,6 +703,17 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
     public_base_url: str = ""
 
     server_version = "BzbzUpdateServer/1.0"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _safe_compare_secret(a: str, b: str) -> bool:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
     def log_message(self, format: str, *args: Any) -> None:
         ts = datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
@@ -658,14 +766,36 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "").strip()
         if auth.startswith("Bearer "):
             token = auth[len("Bearer ") :].strip()
-            if hmac.compare_digest(token, self.repo.admin_password):
+            if token and self._safe_compare_secret(token, self.repo.admin_password):
                 return True
         cookie_header = self.headers.get("Cookie", "")
         if cookie_header:
-            c = SimpleCookie()
-            c.load(cookie_header)
-            morsel = c.get(SESSION_COOKIE_NAME)
-            if morsel and self.repo.verify_session(morsel.value):
+            try:
+                c = SimpleCookie()
+                c.load(cookie_header)
+                morsel = c.get(SESSION_COOKIE_NAME)
+                if morsel and self.repo.verify_session(morsel.value):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _is_sync_authenticated(self) -> bool:
+        if self._is_authenticated():
+            return True
+        sync_hdr = self.headers.get("X-Sync-Token", "").strip()
+        if sync_hdr and (
+            self._safe_compare_secret(sync_hdr, self.repo.sync_token)
+            or self._safe_compare_secret(sync_hdr, self.repo.admin_password)
+        ):
+            return True
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.startswith("Bearer "):
+            token = auth[len("Bearer ") :].strip()
+            if token and (
+                self._safe_compare_secret(token, self.repo.sync_token)
+                or self._safe_compare_secret(token, self.repo.admin_password)
+            ):
                 return True
         return False
 
@@ -727,6 +857,26 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"versions": versions})
             return
 
+        if path == "/api/v1/sync/config":
+            if not self._is_sync_authenticated():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "同步令牌无效或未提供"})
+                return
+            qs = parse_qs(parsed.query)
+            profile = (qs.get("profile") or ["default"])[0]
+            found = self.repo.load_config_sync(profile)
+            if found is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "云端暂无该槽位的配置备份"})
+                return
+            raw_bytes, updated_ms = found
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Updated-At-Ms", str(updated_ms))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
         if path.startswith("/downloads/"):
             self._handle_download_or_head(head_only=False)
             return
@@ -744,7 +894,7 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请求格式错误"})
                 return
             password = str(body.get("password") or "")
-            if not hmac.compare_digest(password, self.repo.admin_password):
+            if not self._safe_compare_secret(password, self.repo.admin_password):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "密码错误"})
                 return
             exp = int(time.time()) + SESSION_TTL_SECONDS
@@ -766,6 +916,45 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/v1/sync/config":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+        if not self._is_sync_authenticated():
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "同步令牌无效或未提供"})
+            return
+        content_length_raw = self.headers.get("Content-Length", "").strip()
+        if not content_length_raw.isdigit():
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "缺少 Content-Length"})
+            return
+        content_length = int(content_length_raw)
+        if content_length <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "配置内容不能为空"})
+            return
+        if content_length > MAX_CONFIG_SYNC_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "配置大小超出 4 MiB 限制"})
+            return
+        qs = parse_qs(parsed.query)
+        profile = (qs.get("profile") or ["default"])[0]
+        chunks: list[bytes] = []
+        remaining = content_length
+        while remaining > 0:
+            chunk = self.rfile.read(min(64 * 1024, remaining))
+            if not chunk:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传流提前中断"})
+                return
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+        try:
+            result = self.repo.save_config_sync(profile=profile, raw_bytes=raw_bytes)
+            self._send_json(HTTPStatus.OK, result)
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+        except Exception as e:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"保存配置失败: {e}"})
+
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
         if not parsed.path.startswith("/api/admin/versions/"):
@@ -779,7 +968,11 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON 解析失败"})
             return
-        updated = self.repo.update_version(version_id, changelog=body.get("changelog"))
+        raw_changelog = body.get("changelog")
+        if raw_changelog is not None and not isinstance(raw_changelog, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "changelog 必须是字符串"})
+            return
+        updated = self.repo.update_version(version_id, changelog=raw_changelog)
         if updated is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "版本不存在"})
             return
@@ -1271,7 +1464,8 @@ cat <<'__BZBZ_EOF_WEB_INDEX__' > "${INSTALL_DIR}/web/index.html"
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
     }
 
     async function checkSession() {
@@ -1438,8 +1632,8 @@ cat <<'__BZBZ_EOF_WEB_INDEX__' > "${INSTALL_DIR}/web/index.html"
             </div>
             <div class="actions">
               <a class="btn btn-ghost" href="${escapeHtml(v.apkPath)}" download>下载 APK</a>
-              <button class="btn btn-ghost" type="button" onclick="editChangelog('${escapeHtml(v.id)}')">编辑日志</button>
-              <button class="btn btn-danger" type="button" onclick="deleteVersion('${escapeHtml(v.id)}', '${escapeHtml(v.versionName)}')">删除</button>
+              <button class="btn btn-ghost" type="button" data-action="edit" data-id="${escapeHtml(v.id)}">编辑日志</button>
+              <button class="btn btn-danger" type="button" data-action="delete" data-id="${escapeHtml(v.id)}" data-version-name="${escapeHtml(v.versionName)}">删除</button>
             </div>
           </div>
           <pre class="changelog" id="cl-${escapeHtml(v.id)}">${escapeHtml(v.changelog || "暂无更新日志")}</pre>
@@ -1447,7 +1641,7 @@ cat <<'__BZBZ_EOF_WEB_INDEX__' > "${INSTALL_DIR}/web/index.html"
       `).join("");
     }
 
-    window.editChangelog = async (id) => {
+    async function editChangelog(id) {
       const current = el(`cl-${id}`)?.textContent || "";
       const next = prompt("请输入新的更新日志：", current === "暂无更新日志" ? "" : current);
       if (next === null) return;
@@ -1459,9 +1653,9 @@ cat <<'__BZBZ_EOF_WEB_INDEX__' > "${INSTALL_DIR}/web/index.html"
       });
       if (res.ok) await loadVersions();
       else alert("保存失败");
-    };
+    }
 
-    window.deleteVersion = async (id, versionName) => {
+    async function deleteVersion(id, versionName) {
       if (!confirm(`确定删除版本 ${versionName} 吗？对应 APK 文件也将被移除。`)) return;
       const res = await fetch(`/api/admin/versions/${encodeURIComponent(id)}`, {
         method: "DELETE",
@@ -1469,7 +1663,20 @@ cat <<'__BZBZ_EOF_WEB_INDEX__' > "${INSTALL_DIR}/web/index.html"
       });
       if (res.ok) await loadVersions();
       else alert("删除失败");
-    };
+    }
+
+    el("versions-list").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-action");
+      const id = btn.getAttribute("data-id") || "";
+      if (!id) return;
+      if (action === "edit") {
+        editChangelog(id);
+      } else if (action === "delete") {
+        deleteVersion(id, btn.getAttribute("data-version-name") || "");
+      }
+    });
 
     el("btn-refresh").addEventListener("click", loadVersions);
     checkSession();
@@ -1490,8 +1697,7 @@ fi
 if [[ -z "${ADMIN_PWD}" ]]; then
   ADMIN_PWD="$("${PYTHON_BIN}" -c 'import secrets; print(secrets.token_urlsafe(12))')"
 fi
-printf '%s
-' "${ADMIN_PWD}" > "${PASSWORD_FILE}"
+(umask 077; printf '%s\n' "${ADMIN_PWD}" > "${PASSWORD_FILE}")
 chmod 600 "${PASSWORD_FILE}"
 
 open_firewall_port
@@ -1510,7 +1716,6 @@ Environment="BZBZ_HOST=${HOST}"
 Environment="BZBZ_PORT=${PORT}"
 Environment="BZBZ_PUBLIC_BASE_URL=${PUBLIC_URL}"
 Environment="BZBZ_DATA_DIR=${INSTALL_DIR}/data"
-Environment="BZBZ_ADMIN_PASSWORD=${ADMIN_PWD}"
 ExecStart=${PYTHON_BIN} ${INSTALL_DIR}/server.py
 Restart=always
 RestartSec=3
@@ -1531,7 +1736,7 @@ else
       sleep 1
     fi
   fi
-  nohup env     BZBZ_HOST="${HOST}"     BZBZ_PORT="${PORT}"     BZBZ_PUBLIC_BASE_URL="${PUBLIC_URL}"     BZBZ_DATA_DIR="${INSTALL_DIR}/data"     BZBZ_ADMIN_PASSWORD="${ADMIN_PWD}"     "${PYTHON_BIN}" "${INSTALL_DIR}/server.py"     > "${INSTALL_DIR}/server.log" 2>&1 &
+  nohup env BZBZ_HOST="${HOST}" BZBZ_PORT="${PORT}" BZBZ_PUBLIC_BASE_URL="${PUBLIC_URL}" BZBZ_DATA_DIR="${INSTALL_DIR}/data" "${PYTHON_BIN}" "${INSTALL_DIR}/server.py" > "${INSTALL_DIR}/server.log" 2>&1 &
   echo $! > "${INSTALL_DIR}/server.pid"
 fi
 
@@ -1561,8 +1766,10 @@ echo "安装目录:     ${INSTALL_DIR}"
 echo "监听端口:     ${HOST}:${PORT}"
 echo "Web 管理后台: ${PUBLIC_URL}/"
 echo "更新检查接口: ${PUBLIC_URL}/api/update/latest"
+echo "云同步接口:   ${PUBLIC_URL}/api/v1/sync/config"
 echo "管理员密码:   ${ADMIN_PWD}"
 echo "密码保存路径: ${PASSWORD_FILE}"
+echo "同步令牌路径: ${INSTALL_DIR}/data/sync_token.txt"
 echo "------------------------------------------"
 echo "如使用阿里云/腾讯云，请在安全组入方向放行 TCP ${PORT} 端口。"
 echo "常用命令: systemctl status ${SERVICE_NAME} | journalctl -u ${SERVICE_NAME} -f"

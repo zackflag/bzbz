@@ -762,6 +762,7 @@ private fun PlayerActivity.restartPlayerActivityWithSession(nextSession: PlayerS
     val engine = player ?: return
 
     suppressAutoPipOnce = true
+    keepPlaylistTokenOnDestroy = true
     val resumePosMs = engine.currentPosition.coerceAtLeast(0L)
     val resumePlayWhenReady = engine.playWhenReady
     engine.pause()

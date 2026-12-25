@@ -725,12 +725,15 @@ class SettingsInteractionHandler(
                 if (next) {
                     AppToast.show(activity, "正在启动投屏接收器…")
                     BiliCastReceiver.startAsync(activity.applicationContext, prefs.biliCastDeviceName) { started, summary ->
-                        if (activity.isFinishing || activity.isDestroyed) return@startAsync
                         if (started) {
                             prefs.biliCastReceiverEnabled = true
-                            AppToast.show(activity, "投屏接收器已启动：$summary")
-                        } else {
+                        } else if (!BiliCastReceiver.isRunning()) {
                             prefs.biliCastReceiverEnabled = false
+                        }
+                        if (activity.isFinishing || activity.isDestroyed) return@startAsync
+                        if (started) {
+                            AppToast.show(activity, "投屏接收器已启动：$summary")
+                        } else if (!BiliCastReceiver.isRunning()) {
                             AppToast.show(activity, "投屏接收器启动失败，请检查端口占用或网络状态")
                         }
                         renderer.refreshSection(entry.id)
@@ -1809,7 +1812,9 @@ class SettingsInteractionHandler(
         runCatching { BiliClient.apiOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.cdnOkHttp.connectionPool.evictAll() }
         runCatching { BiliClient.appCdnOkHttp.connectionPool.evictAll() }
+        runCatching { BiliClient.imageOkHttp.connectionPool.evictAll() }
         runCatching { ApkUpdater.evictConnections() }
+        runCatching { ConfigCloudSync.evictConnections() }
     }
 
     private fun showChoiceDialog(title: String, items: List<String>, current: String, onPicked: (String) -> Unit) {
@@ -2881,10 +2886,13 @@ class SettingsInteractionHandler(
             activity.lifecycleScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
+                        // Evict live OkHttp disk cache through its API instead of deleting its directory underneath it.
+                        runCatching { BiliClient.imageOkHttp.cache?.evictAll() }
                         val dirs = listOfNotNull(activity.cacheDir, activity.externalCacheDir)
                         for (dir in dirs) {
                             for (child in (dir.listFiles() ?: emptyArray())) {
                                 currentCoroutineContext().ensureActive()
+                                if (dir == activity.cacheDir && child.name == "image_http_cache") continue
                                 runCatching { child.deleteRecursively() }
                             }
                         }

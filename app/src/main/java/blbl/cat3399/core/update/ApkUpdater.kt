@@ -142,7 +142,7 @@ object ApkUpdater {
         }
     }
 
-    private fun fetchLatestUpdateOnce(apiUrl: String, baseUrl: String): RemoteUpdate {
+    private suspend fun fetchLatestUpdateOnce(apiUrl: String, baseUrl: String): RemoteUpdate {
         val req =
             Request.Builder()
                 .url(apiUrl)
@@ -150,11 +150,12 @@ object ApkUpdater {
                 .get()
                 .build()
         val call = okHttp.newCall(req)
-        val res = call.execute()
+        val res = call.await()
         res.use { r ->
             check(r.isSuccessful) { "HTTP ${r.code} ${r.message}" }
             val body = r.body ?: error("服务端返回空内容")
-            return parseServerUpdateResponse(body.string(), baseUrl = baseUrl)
+            val raw = withContext(Dispatchers.IO) { body.string() }
+            return parseServerUpdateResponse(raw, baseUrl = baseUrl)
         }
     }
 
@@ -181,11 +182,11 @@ object ApkUpdater {
     }
 
     private fun parseVersionObject(obj: JSONObject, baseUrl: String): RemoteUpdate? {
-        val versionName = obj.optString("versionName", "").trim()
+        val versionName = optCleanString(obj, "versionName")
         if (versionName.isBlank()) return null
         val versionCode = obj.optInt("versionCode", 0).coerceAtLeast(0)
-        val apkPath = obj.optString("apkPath", "").trim()
-        val rawApkUrl = obj.optString("apkUrl", "").trim()
+        val apkPath = optCleanString(obj, "apkPath")
+        val rawApkUrl = optCleanString(obj, "apkUrl")
         val cleanBase = baseUrl.trim().trimEnd('/')
         val resolvedApkUrl =
             when {
@@ -195,18 +196,21 @@ object ApkUpdater {
                 else -> return null
             }
         return RemoteUpdate(
-            id = obj.optString("id", "").trim(),
+            id = optCleanString(obj, "id"),
             versionName = versionName,
             versionCode = versionCode,
-            channel = obj.optString("channel", "all").trim().ifBlank { "all" },
-            packageName = obj.optString("packageName", BuildConfig.APPLICATION_ID).trim(),
-            changelog = obj.optString("changelog", "").trim(),
+            channel = optCleanString(obj, "channel").ifBlank { "all" },
+            packageName = optCleanString(obj, "packageName").ifBlank { BuildConfig.APPLICATION_ID },
+            changelog = optCleanString(obj, "changelog"),
             apkUrl = resolvedApkUrl,
             fileSize = obj.optLong("fileSize", 0L).coerceAtLeast(0L),
-            sha256 = obj.optString("sha256", "").trim().takeIf { it.isNotBlank() },
-            uploadedAt = obj.optString("uploadedAt", "").trim(),
+            sha256 = optCleanString(obj, "sha256").takeIf { it.isNotBlank() },
+            uploadedAt = optCleanString(obj, "uploadedAt"),
         )
     }
+
+    private fun optCleanString(obj: JSONObject, key: String): String =
+        if (obj.isNull(key)) "" else obj.optString(key, "").trim()
 
     fun isRemoteNewer(
         remote: RemoteUpdate,
@@ -261,72 +265,90 @@ object ApkUpdater {
         onProgress: (Progress) -> Unit,
     ): File {
         onProgress(Progress.Connecting)
+        val appCtx = context.applicationContext
 
-        val dir = File(context.cacheDir, "apk_update").apply { mkdirs() }
-        val part = File(dir, "update.apk.part")
-        val target = File(dir, "update.apk")
-        runCatching { part.delete() }
-        runCatching { target.delete() }
+        val (part, target) =
+            withContext(Dispatchers.IO) {
+                val baseDir =
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                        appCtx.externalCacheDir ?: appCtx.cacheDir
+                    } else {
+                        appCtx.cacheDir
+                    }
+                val dir = File(baseDir, "apk_update").apply { mkdirs() }
+                val p = File(dir, "update.apk.part")
+                val t = File(dir, "update.apk")
+                runCatching { p.delete() }
+                runCatching { t.delete() }
+                p to t
+            }
 
         val req = Request.Builder().url(url).get().build()
-        val call = okHttp.newCall(req)
-        val res = call.await()
-        val actualSha256 =
-            res.use { r ->
-                check(r.isSuccessful) { "HTTP ${r.code} ${r.message}" }
-                val body = r.body ?: error("下载响应为空")
-                val total = body.contentLength().takeIf { it > 0 }
-                withContext(Dispatchers.IO) {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    body.byteStream().use { input ->
-                        FileOutputStream(part).use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            var downloaded = 0L
+        return withContext(Dispatchers.IO) {
+            val call = okHttp.newCall(req)
+            val cancelHandle =
+                coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { call.cancel() }
+                }
+            val actualSha256 =
+                try {
+                    call.await().use { r ->
+                        check(r.isSuccessful) { "HTTP ${r.code} ${r.message}" }
+                        val body = r.body ?: error("下载响应为空")
+                        val total = body.contentLength().takeIf { it > 0 }
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        body.byteStream().use { input ->
+                            FileOutputStream(part).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                var downloaded = 0L
 
-                            var lastEmitAtMs = 0L
-                            var speedAtMs = System.currentTimeMillis()
-                            var speedBytes = 0L
-                            var bytesPerSecond = 0L
+                                var lastEmitAtMs = 0L
+                                var speedAtMs = System.currentTimeMillis()
+                                var speedBytes = 0L
+                                var bytesPerSecond = 0L
 
-                            while (true) {
-                                ensureActive()
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                output.write(buf, 0, read)
-                                digest.update(buf, 0, read)
-                                downloaded += read
+                                while (true) {
+                                    ensureActive()
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    output.write(buf, 0, read)
+                                    digest.update(buf, 0, read)
+                                    downloaded += read
 
-                                speedBytes += read
-                                val nowMs = System.currentTimeMillis()
-                                val speedElapsedMs = nowMs - speedAtMs
-                                if (speedElapsedMs >= 1_000) {
-                                    bytesPerSecond = (speedBytes * 1_000L / speedElapsedMs.coerceAtLeast(1)).coerceAtLeast(0)
-                                    speedBytes = 0L
-                                    speedAtMs = nowMs
+                                    speedBytes += read
+                                    val nowMs = System.currentTimeMillis()
+                                    val speedElapsedMs = nowMs - speedAtMs
+                                    if (speedElapsedMs >= 1_000) {
+                                        bytesPerSecond = (speedBytes * 1_000L / speedElapsedMs.coerceAtLeast(1)).coerceAtLeast(0)
+                                        speedBytes = 0L
+                                        speedAtMs = nowMs
+                                    }
+
+                                    if (nowMs - lastEmitAtMs >= 200) {
+                                        lastEmitAtMs = nowMs
+                                        onProgress(Progress.Downloading(downloadedBytes = downloaded, totalBytes = total, bytesPerSecond = bytesPerSecond))
+                                    }
                                 }
-
-                                if (nowMs - lastEmitAtMs >= 200) {
-                                    lastEmitAtMs = nowMs
-                                    onProgress(Progress.Downloading(downloadedBytes = downloaded, totalBytes = total, bytesPerSecond = bytesPerSecond))
-                                }
+                                output.fd.sync()
                             }
-                            output.fd.sync()
                         }
+                        digest.digest().joinToString("") { b -> "%02x".format(Locale.US, b) }
                     }
-                    digest.digest().joinToString("") { b -> "%02x".format(Locale.US, b) }
+                } finally {
+                    cancelHandle?.dispose()
+                }
+
+            check(part.exists() && part.length() > 0) { "下载的 APK 文件为空" }
+            val expected = expectedSha256?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            if (expected != null) {
+                check(actualSha256.equals(expected, ignoreCase = true)) {
+                    "APK 校验失败（SHA-256 不匹配）"
                 }
             }
-
-        check(part.exists() && part.length() > 0) { "下载的 APK 文件为空" }
-        val expected = expectedSha256?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
-        if (expected != null) {
-            check(actualSha256.equals(expected, ignoreCase = true)) {
-                "APK 校验失败（SHA-256 不匹配）"
-            }
+            verifyArchivePackageName(appCtx, part)
+            check(part.renameTo(target)) { "重命名安装包失败" }
+            target
         }
-        verifyArchivePackageName(context, part)
-        check(part.renameTo(target)) { "重命名安装包失败" }
-        return target
     }
 
     @Suppress("DEPRECATION")
@@ -383,7 +405,11 @@ object ApkUpdater {
             val authority = "${context.packageName}.fileprovider"
             FileProvider.getUriForFile(context, authority, apkFile)
         } else {
-            apkFile.setReadable(true, false)
+            runCatching {
+                apkFile.parentFile?.setExecutable(true, false)
+                apkFile.parentFile?.parentFile?.setExecutable(true, false)
+                apkFile.setReadable(true, false)
+            }
             Uri.fromFile(apkFile)
         }
     }

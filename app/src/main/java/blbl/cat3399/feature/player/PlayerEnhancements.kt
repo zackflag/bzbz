@@ -360,6 +360,7 @@ internal fun PlayerActivity.handleSleepTimerOnPlaybackEnded(engine: BlblPlayerEn
     applyPlaybackMode(engine)
     clearAutoNextState(reason = "sleep_timer", resetUserCancellation = false)
     engine.pause()
+    stopBackgroundAudioServiceIfNeeded()
     AppToast.showLong(this, "定时关闭：当前视频已播完，已停止播放")
     (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
     return true
@@ -372,6 +373,7 @@ private fun PlayerActivity.triggerSleepTimerStop() {
         applyPlaybackMode(engine)
         engine.pause()
     }
+    stopBackgroundAudioServiceIfNeeded()
     AppToast.showLong(this, "定时关闭时间已到，已暂停播放")
     (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
 }

@@ -160,6 +160,7 @@ class LivePlayerActivity : BaseActivity() {
     private var loadPlayJob: Job? = null
     private var autoFailoverJob: Job? = null
     private var liveEntryReportedRoomId: Long = 0L
+    private var initialLiveRoomPrefLoaded: Boolean = false
     private var finishOnBackKeyUp: Boolean = false
     private var controlsVisible: Boolean = false
     private var lastInteractionAtMs: Long = 0L
@@ -278,6 +279,7 @@ class LivePlayerActivity : BaseActivity() {
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
         val remembered = LiveRoomPreferenceStore.load(prefs, roomId)
+        initialLiveRoomPrefLoaded = remembered != null || sessionOverrideJson != null
         session =
             LiveSession(
                 engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
@@ -1667,6 +1669,17 @@ class LivePlayerActivity : BaseActivity() {
             realRoomId = info.roomId
             lastLiveStatus = info.liveStatus
             updateLiveUpQuickCardOwner(info)
+            if (initial && !initialLiveRoomPrefLoaded && realRoomId > 0L && realRoomId != roomId) {
+                val rememberedReal = LiveRoomPreferenceStore.load(BiliClient.prefs, realRoomId)
+                if (rememberedReal != null) {
+                    initialLiveRoomPrefLoaded = true
+                    session =
+                        session.copy(
+                            targetQn = rememberedReal.targetQn.takeIf { it > 0 } ?: session.targetQn,
+                            lineOrder = rememberedReal.lineOrder.takeIf { it >= 1 } ?: session.lineOrder,
+                        )
+                }
+            }
 
             val title = info.title.ifBlank { roomTitle }
             binding.tvTitle.text =
@@ -1675,7 +1688,7 @@ class LivePlayerActivity : BaseActivity() {
                     if (roomUname.isNotBlank()) append(" · ").append(roomUname)
                 }
 
-            val qn = session.targetQn.takeIf { it > 0 } ?: 150
+            val qn = session.targetQn.takeIf { it > 0 } ?: LIVE_QN_ORIGINAL
             val play = BiliApi.livePlayUrl(realRoomId, qn, highBitrateEnabled = session.highBitrateEnabled)
             lastPlay = play
             if (play.lines.isNotEmpty()) {

@@ -60,14 +60,19 @@ internal class WebVideoMapper(
         val data = json.optJSONObject("data") ?: json.optJSONObject("result") ?: JSONObject()
         val dash = parseDash(data.optJSONObject("dash"))
         val progressive = parseProgressive(data.optJSONArray("durl"))
+        val durationMs = resolveDurationMs(dash = dash, timeLengthMs = data.optLong("timelength", -1L), progressive = progressive)
         return VideoPlayStream(
             source = source,
             request = request,
-            durationMs = resolveDurationMs(dash = dash, timeLengthMs = data.optLong("timelength", -1L), progressive = progressive),
+            durationMs = durationMs,
             dash = dash,
             progressive = progressive,
             supportFormats = parseSupportFormats(data.optJSONArray("support_formats")),
-            clipSegments = parseClipSegments(data.optJSONArray("clip_info_list") ?: data.optJSONArray("clipInfoList")),
+            clipSegments =
+                parseClipSegments(
+                    arr = data.optJSONArray("clip_info_list") ?: data.optJSONArray("clipInfoList"),
+                    durationMs = durationMs,
+                ),
             resume = parseResume(data),
             vVoucher = data.optString("v_voucher", "").trim().takeIf { it.isNotBlank() },
         )
@@ -702,9 +707,13 @@ internal class WebVideoMapper(
         return out
     }
 
-    private fun parseClipSegments(arr: JSONArray?): List<VideoPlayClipSegment> {
-        if (arr == null) return emptyList()
-        val out = ArrayList<VideoPlayClipSegment>(arr.length())
+    private fun parseClipSegments(
+        arr: JSONArray?,
+        durationMs: Long? = null,
+    ): List<VideoPlayClipSegment> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val rawSegments = ArrayList<Triple<String, Double, Double>>(arr.length())
+        var maxRaw = 0.0
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val clipType = obj.optString("clipType", obj.optString("clip_type", "")).trim()
@@ -716,9 +725,17 @@ internal class WebVideoMapper(
                 }
             val startRaw = obj.optDouble("start", Double.NaN)
             val endRaw = obj.optDouble("end", Double.NaN)
-            if (!startRaw.isFinite() || !endRaw.isFinite()) continue
-            val startMs = normalizeClipTimeToMs(startRaw).coerceAtLeast(0L)
-            val endMs = normalizeClipTimeToMs(endRaw).coerceAtLeast(0L)
+            if (!startRaw.isFinite() || !endRaw.isFinite() || endRaw <= startRaw) continue
+            rawSegments += Triple(category, startRaw, endRaw)
+            if (startRaw > maxRaw) maxRaw = startRaw
+            if (endRaw > maxRaw) maxRaw = endRaw
+        }
+        if (rawSegments.isEmpty()) return emptyList()
+        val unitIsMillis = isClipTimeMillis(maxRawValue = maxRaw, durationMs = durationMs)
+        val out = ArrayList<VideoPlayClipSegment>(rawSegments.size)
+        for ((category, startRaw, endRaw) in rawSegments) {
+            val startMs = scaleClipTimeToMs(startRaw, unitIsMillis).coerceAtLeast(0L)
+            val endMs = scaleClipTimeToMs(endRaw, unitIsMillis).coerceAtLeast(0L)
             if (endMs <= startMs) continue
             out += VideoPlayClipSegment(category = category, startMs = startMs, endMs = endMs)
         }
@@ -794,7 +811,34 @@ internal class WebVideoMapper(
         return codecs.startsWith("dvhe") || codecs.startsWith("dvh1") || codecs.contains("dovi")
     }
 
-    private fun normalizeClipTimeToMs(value: Double): Long {
-        return if (value >= 10_000.0) value.toLong() else (value * 1000.0).toLong()
+    internal fun isClipTimeMillis(
+        maxRawValue: Double,
+        durationMs: Long? = null,
+    ): Boolean {
+        if (durationMs != null && durationMs > 0L) {
+            val durationSec = durationMs / 1000.0
+            return maxRawValue > durationSec * 1.1
+        }
+        return maxRawValue >= 100_000.0
     }
+
+    private fun scaleClipTimeToMs(
+        value: Double,
+        isMillis: Boolean,
+    ): Long = if (isMillis) value.toLong() else (value * 1000.0).toLong()
+
+    internal fun normalizeClipPairToMs(
+        startRaw: Double,
+        endRaw: Double,
+        durationMs: Long? = null,
+    ): Pair<Long, Long> {
+        val isMillis = isClipTimeMillis(maxOf(startRaw, endRaw), durationMs)
+        return scaleClipTimeToMs(startRaw, isMillis).coerceAtLeast(0L) to
+            scaleClipTimeToMs(endRaw, isMillis).coerceAtLeast(0L)
+    }
+
+    internal fun normalizeClipTimeToMs(
+        value: Double,
+        durationMs: Long? = null,
+    ): Long = scaleClipTimeToMs(value, isClipTimeMillis(value, durationMs))
 }

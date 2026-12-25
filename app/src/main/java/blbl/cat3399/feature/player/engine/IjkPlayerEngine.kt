@@ -792,7 +792,10 @@ internal class IjkPlayerEngine(
             }
         val name = "blbl_dash_${md5Hex(key)}.mpd"
         val file = File(appContext.cacheDir, name)
-        file.writeText(mpd, Charsets.UTF_8)
+        val mpdBytes = mpd.toByteArray(Charsets.UTF_8)
+        if (!file.exists() || file.length() != mpdBytes.size.toLong()) {
+            file.writeBytes(mpdBytes)
+        }
         createdMpdFiles.add(file)
         return file
     }

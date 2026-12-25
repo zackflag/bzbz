@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.SeekBar
 import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -338,8 +339,28 @@ class PlayerActivity : BaseActivity() {
     private var exitCleanupRequested: Boolean = false
     private var exitCleanupReason: String? = null
     internal var suppressAutoPipOnce: Boolean = false
+    internal var keepPlaylistTokenOnDestroy: Boolean = false
     private var backgroundAudioServiceStarted: Boolean = false
     @Volatile private var cachedCastState: BiliCastPlaybackState = BiliCastPlaybackState()
+
+    internal fun stopBackgroundAudioServiceIfNeeded() {
+        if (backgroundAudioServiceStarted) {
+            PlaybackAudioService.stop(this)
+            backgroundAudioServiceStarted = false
+        }
+    }
+
+    internal fun updateBackgroundAudioNotificationIfActive() {
+        if (!backgroundAudioServiceStarted) return
+        PlaybackAudioService.updateIfRunning(
+            context = this,
+            title = currentMainTitle ?: binding.tvTitle.text?.toString(),
+            bvid = currentBvid,
+            cid = currentCid,
+            aid = currentAid,
+            epId = currentEpId,
+        )
+    }
 
     internal fun updateCastStateSnapshot() {
         val eng = player ?: return
@@ -363,6 +384,9 @@ class PlayerActivity : BaseActivity() {
 
             override fun onCastPause() {
                 player?.pause()
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    stopBackgroundAudioServiceIfNeeded()
+                }
                 updateCastStateSnapshot()
             }
 
@@ -1091,8 +1115,14 @@ class PlayerActivity : BaseActivity() {
                                 return
                             }
                         }
+                        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                            stopBackgroundAudioServiceIfNeeded()
+                        }
                         AppToast.show(this@PlayerActivity, "播放失败：${playbackException.errorCodeName}")
                         return
+                    }
+                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        stopBackgroundAudioServiceIfNeeded()
                     }
                     AppToast.showLong(this@PlayerActivity, "播放失败：${error.message ?: "未知错误"}")
                 }
@@ -1563,6 +1593,7 @@ class PlayerActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
+        stopBackgroundAudioServiceIfNeeded()
         PlayerOsdSizing.applyTheme(this)
         PlayerUiMode.applyVideo(this, binding)
         applyOsdButtonsVisibility()
@@ -1965,10 +1996,7 @@ class PlayerActivity : BaseActivity() {
             return
         }
         BiliCastReceiver.unregisterPlaybackBridge(biliCastBridge)
-        if (backgroundAudioServiceStarted) {
-            PlaybackAudioService.stop(this)
-            backgroundAudioServiceStarted = false
-        }
+        stopBackgroundAudioServiceIfNeeded()
         player?.pause()
         if ((exitCleanupRequested || isFinishing) && !isChangingConfigurations) {
             val tDetach = SystemClock.elapsedRealtime()
@@ -1993,10 +2021,7 @@ class PlayerActivity : BaseActivity() {
         suppressAutoPipOnce = false
         binding.danmakuView.setBackgroundPaused(false)
         BiliCastReceiver.registerPlaybackBridge(biliCastBridge)
-        if (backgroundAudioServiceStarted) {
-            PlaybackAudioService.stop(this)
-            backgroundAudioServiceStarted = false
-        }
+        stopBackgroundAudioServiceIfNeeded()
         updateCastStateSnapshot()
         val engine = player ?: return
         val exo = (engine as? ExoPlayerEngine)?.exoPlayer
@@ -2089,6 +2114,7 @@ class PlayerActivity : BaseActivity() {
 
     override fun onDestroy() {
         BiliCastReceiver.unregisterPlaybackBridge(biliCastBridge)
+        stopBackgroundAudioServiceIfNeeded()
         PlaybackAudioService.stop(this)
         val t0 = SystemClock.elapsedRealtime()
         exitTraceDestroyAtMs = t0
@@ -2136,6 +2162,10 @@ class PlayerActivity : BaseActivity() {
         partsListLoadMoreCallbacks.clear()
         loadJob?.cancel()
         cancelDanmakuLoading(reason = "destroy")
+        cancelDanmakuMaskLoading()
+        if (::binding.isInitialized) {
+            binding.danmakuView.setWebMask(null)
+        }
         loadJob = null
         dismissAutoResumeHint()
         stopReportProgressLoop(flush = false, reason = "destroy")
@@ -2157,7 +2187,9 @@ class PlayerActivity : BaseActivity() {
             exitTraceLog("exo:release:done", "cost=${releaseCostMs}ms thread=${Thread.currentThread().name}")
         }
         player = null
-        pageListToken?.let(PlayerPlaylistStore::remove)
+        if (!keepPlaylistTokenOnDestroy) {
+            pageListToken?.let(PlayerPlaylistStore::remove)
+        }
         ActivityStackLimiter.unregister(group = ACTIVITY_STACK_GROUP, activity = this)
         trace?.log("activity:onDestroy:beforeSuper")
         val totalCostMs = SystemClock.elapsedRealtime() - t0

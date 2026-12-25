@@ -4,9 +4,13 @@ import blbl.cat3399.core.api.AiSummaryApi
 import blbl.cat3399.core.api.VideoAiSummary
 import blbl.cat3399.core.api.VideoAiSummaryOutline
 import blbl.cat3399.core.api.VideoAiSummaryPoint
+import blbl.cat3399.core.api.video.web.WebVideoMapper
+import blbl.cat3399.core.cast.BiliCastPlaybackBridge
+import blbl.cat3399.core.cast.BiliCastPlaybackState
 import blbl.cat3399.core.cast.BiliCastReceiver
 import blbl.cat3399.core.cast.BiliCastTarget
 import blbl.cat3399.core.cast.BiliCastUriParser
+import blbl.cat3399.core.image.ImageLoader
 import blbl.cat3399.core.model.Danmaku
 import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.prefs.AppPrefs
@@ -14,6 +18,7 @@ import blbl.cat3399.core.prefs.ConfigCloudSync
 import blbl.cat3399.feature.live.LiveRoomPreferenceStore
 import blbl.cat3399.feature.player.danmaku.DanmakuDuplicateMerger
 import blbl.cat3399.feature.player.danmaku.DanmakuWebMaskParser
+import blbl.cat3399.feature.player.danmaku.SvgPathToAndroidPath
 import blbl.cat3399.feature.video.ContentFilterRules
 import blbl.cat3399.feature.video.VideoCardVisibilityFilter
 import org.junit.After
@@ -24,9 +29,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPOutputStream
 
 class Phase2And3FeaturesTest {
@@ -307,5 +315,149 @@ class Phase2And3FeaturesTest {
         // 7. AiSummaryApi non-zero resultCode treated as empty
         val failedSummary = VideoAiSummary(resultCode = 1, resultType = 0, summary = "ignored", outlines = emptyList())
         assertFalse(failedSummary.hasContent)
+    }
+
+    @Test
+    fun biliCastReceiver_real_http_requests_do_not_deadlock_and_handle_soap_cast_and_chunked_overflow() {
+        val launched = AtomicReference<BiliCastTarget?>()
+        val seekTargetMs = AtomicLong(-1L)
+        val bridge =
+            object : BiliCastPlaybackBridge {
+                override fun currentState(): BiliCastPlaybackState =
+                    BiliCastPlaybackState(
+                        isPlaying = true,
+                        positionMs = 65_000L,
+                        durationMs = 300_000L,
+                        title = "测试视频",
+                    )
+
+                override fun onCastPlay() = Unit
+
+                override fun onCastPause() = Unit
+
+                override fun onCastStop() = Unit
+
+                override fun onCastSeekTo(positionMs: Long) {
+                    seekTargetMs.set(positionMs)
+                }
+            }
+
+        fun sendRawHttp(port: Int, rawRequest: String): String {
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                sock.getOutputStream().write(rawRequest.toByteArray(Charsets.UTF_8))
+                sock.getOutputStream().flush()
+                return sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+        }
+
+        BiliCastReceiver.registerPlaybackBridge(bridge)
+        BiliCastReceiver.testLaunchTargetHook = { launched.set(it) }
+        BiliCastReceiver.testMainDispatchHook = { it.invoke() }
+        val port = BiliCastReceiver.startHttpServerForTest(port = 0, deviceName = "测试客厅 TV")
+        try {
+            assertTrue(port > 0)
+            assertTrue(BiliCastReceiver.isRunning())
+
+            // 1. GET /description.xml must respond promptly (regression test for ThreadPoolExecutor corePoolSize=2 deadlock)
+            val descResp =
+                sendRawHttp(
+                    port,
+                    "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                )
+            assertTrue(descResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(descResp.contains("测试客厅 TV"))
+            assertTrue(descResp.contains("AVTransport"))
+
+            // 2. POST /bzbz/cast launches target
+            val castBody = "{\"bvid\":\"BV1GJ411x7h7\",\"cid\":123,\"positionMs\":45000}"
+            val castResp =
+                sendRawHttp(
+                    port,
+                    "POST /bzbz/cast HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: ${castBody.toByteArray().size}\r\nConnection: close\r\n\r\n$castBody",
+                )
+            assertTrue(castResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(castResp.contains("\"ok\":true"))
+            val castTarget = launched.get()
+            assertTrue(castTarget is BiliCastTarget.Vod)
+            assertEquals("BV1GJ411x7h7", (castTarget as BiliCastTarget.Vod).bvid)
+            assertEquals(45_000L, castTarget.startPositionMs)
+
+            // 3. SOAPAction without '#' falls back to SOAP XML body action
+            val soapInfoBody = "<s:Envelope><s:Body><u:GetTransportInfo xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/></s:Body></s:Envelope>"
+            val soapInfoResp =
+                sendRawHttp(
+                    port,
+                    "POST /avtransport/control HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSOAPAction: \"urn:schemas-upnp-org:service:AVTransport:1\"\r\nContent-Length: ${soapInfoBody.toByteArray().size}\r\nConnection: close\r\n\r\n$soapInfoBody",
+                )
+            assertTrue(soapInfoResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(soapInfoResp.contains("<CurrentTransportState>PLAYING</CurrentTransportState>"))
+
+            // 4. SOAP Seek dispatches target position to bridge
+            val soapSeekBody = "<s:Envelope><s:Body><u:Seek><Unit>REL_TIME</Unit><Target>00:02:15</Target></u:Seek></s:Body></s:Envelope>"
+            val soapSeekResp =
+                sendRawHttp(
+                    port,
+                    "POST /avtransport/control HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSOAPAction: \"urn:schemas-upnp-org:service:AVTransport:1#Seek\"\r\nContent-Length: ${soapSeekBody.toByteArray().size}\r\nConnection: close\r\n\r\n$soapSeekBody",
+                )
+            assertTrue(soapSeekResp.startsWith("HTTP/1.1 200 OK"))
+            assertEquals(135_000L, seekTargetMs.get())
+
+            // 5. Chunked integer-overflow payload (1 byte + 0x7fffffff) is rejected with 413 instead of OOM
+            val overflowPayload = "1\r\na\r\n7fffffff\r\n"
+            val overflowResp =
+                sendRawHttp(
+                    port,
+                    "POST /bzbz/cast HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n$overflowPayload",
+                )
+            assertTrue(overflowResp.startsWith("HTTP/1.1 413 Payload Too Large"))
+
+            // 6. Oversized >Int.MAX_VALUE Content-Length is rejected with 413 instead of silently treated as 0
+            val hugeLenResp =
+                sendRawHttp(
+                    port,
+                    "POST /bzbz/cast HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 9999999999\r\nConnection: close\r\n\r\n",
+                )
+            assertTrue(hugeLenResp.startsWith("HTTP/1.1 413 Payload Too Large"))
+
+            // 7. Invalid hex chunk size is rejected with 400 Bad Request instead of silently truncated
+            val badChunkResp =
+                sendRawHttp(
+                    port,
+                    "POST /bzbz/cast HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZZ\r\n",
+                )
+            assertTrue(badChunkResp.startsWith("HTTP/1.1 400 Bad Request"))
+        } finally {
+            BiliCastReceiver.stop()
+            BiliCastReceiver.unregisterPlaybackBridge(bridge)
+            BiliCastReceiver.testLaunchTargetHook = null
+            BiliCastReceiver.testMainDispatchHook = null
+        }
+    }
+
+    @Test
+    fun webVideoMapper_normalizeClipTimeToMs_handles_long_movies_and_ms_values() {
+        val mapper = WebVideoMapper(source = blbl.cat3399.core.api.BiliApiSource.WEB)
+        // 3-hour movie (10,800s = 10,800,000ms): ED at 10,200s..10,300s must stay 10,200,000ms..10,300,000ms
+        assertEquals(10_200_000L to 10_300_000L, mapper.normalizeClipPairToMs(10_200.0, 10_300.0, durationMs = 10_800_000L))
+        // 24-min anime (1,440s) with ms-encoded OP starting near 0s (1000ms..90000ms) must NOT mis-scale start as seconds
+        assertEquals(1_000L to 90_000L, mapper.normalizeClipPairToMs(1_000.0, 90_000.0, durationMs = 1_440_000L))
+        // Normal seconds without duration hint
+        assertEquals(90_000L, mapper.normalizeClipTimeToMs(90.0, durationMs = null))
+    }
+
+    @Test
+    fun webMask_parseFloatNoAlloc_and_imageLoader_buckets_are_accurate() {
+        assertEquals(-12.34f, SvgPathToAndroidPath.parseFloatNoAlloc("M-12.34,56", 1, 7), 1e-5f)
+        assertEquals(0.015f, SvgPathToAndroidPath.parseFloatNoAlloc("1.5e-2", 0, 6), 1e-6f)
+        assertEquals(1000f, SvgPathToAndroidPath.parseFloatNoAlloc("+1E3", 0, 4), 1e-4f)
+        assertEquals(0.25f, SvgPathToAndroidPath.parseFloatNoAlloc(".25", 0, 3), 1e-6f)
+
+        assertEquals(1024, ImageLoader.quantizeTargetDimPx(0))
+        assertEquals(512, ImageLoader.quantizeTargetDimPx(480))
+        assertEquals(1024, ImageLoader.quantizeTargetDimPx(720))
+        assertEquals(2048, ImageLoader.quantizeTargetDimPx(1920))
+        assertTrue(ImageLoader.isSameUrlWithAtLeastBucket("https://i0.hdslb.com/a.jpg#1024", "https://i0.hdslb.com/a.jpg", 512))
+        assertFalse(ImageLoader.isSameUrlWithAtLeastBucket("https://i0.hdslb.com/a.jpg#512", "https://i0.hdslb.com/a.jpg", 1024))
     }
 }

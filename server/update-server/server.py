@@ -73,6 +73,10 @@ class UpdateRepository:
         self.apks_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.config_sync_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.config_sync_dir, 0o700)
+        except OSError:
+            pass
         self._clean_stale_tmp()
 
         self.session_secret = self._load_or_create_secret()
@@ -80,6 +84,27 @@ class UpdateRepository:
         self.sync_token_path = data_dir / "sync_token.txt"
         self.sync_token = self._resolve_sync_token()
         self._versions = self._load_metadata()
+
+    @staticmethod
+    def _write_private_bytes(path: Path, data: bytes) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            fh = os.fdopen(fd, "wb")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(data)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     def _clean_stale_tmp(self) -> None:
         for item in self.tmp_dir.iterdir():
@@ -95,11 +120,7 @@ class UpdateRepository:
             if raw:
                 return raw
         secret = secrets.token_hex(32).encode("ascii")
-        self.secret_path.write_bytes(secret)
-        try:
-            os.chmod(self.secret_path, 0o600)
-        except OSError:
-            pass
+        self._write_private_bytes(self.secret_path, secret)
         return secret
 
     def _resolve_admin_password(self) -> str:
@@ -111,12 +132,8 @@ class UpdateRepository:
             if saved:
                 return saved
         generated = secrets.token_urlsafe(12)
-        self.password_path.write_text(generated + "\n", encoding="utf-8")
-        try:
-            os.chmod(self.password_path, 0o600)
-        except OSError:
-            pass
-        print(f"[INFO] Generated initial admin password saved in {self.password_path}: {generated}", flush=True)
+        self._write_private_bytes(self.password_path, (generated + "\n").encode("utf-8"))
+        print(f"[INFO] Generated initial admin password saved in {self.password_path}", flush=True)
         return generated
 
     def _resolve_sync_token(self) -> str:
@@ -128,12 +145,8 @@ class UpdateRepository:
             if saved:
                 return saved
         generated = secrets.token_urlsafe(18)
-        self.sync_token_path.write_text(generated + "\n", encoding="utf-8")
-        try:
-            os.chmod(self.sync_token_path, 0o600)
-        except OSError:
-            pass
-        print(f"[INFO] Generated dedicated config sync token saved in {self.sync_token_path}: {generated}", flush=True)
+        self._write_private_bytes(self.sync_token_path, (generated + "\n").encode("utf-8"))
+        print(f"[INFO] Generated dedicated config sync token saved in {self.sync_token_path}", flush=True)
         return generated
 
     def _load_metadata(self) -> list[dict[str, Any]]:
@@ -240,6 +253,8 @@ class UpdateRepository:
             return dict(record)
 
     def update_version(self, version_id: str, changelog: Optional[str] = None) -> Optional[dict[str, Any]]:
+        if changelog is not None and not isinstance(changelog, str):
+            raise ValueError("changelog 必须是字符串")
         with self._lock:
             for item in self._versions:
                 if item.get("id") == version_id:
@@ -313,11 +328,7 @@ class UpdateRepository:
         with self._lock:
             tmp = target.with_suffix(f".{secrets.token_hex(6)}.tmp")
             try:
-                tmp.write_bytes(raw_bytes)
-                try:
-                    os.chmod(tmp, 0o600)
-                except OSError:
-                    pass
+                self._write_private_bytes(tmp, raw_bytes)
                 tmp.replace(target)
                 try:
                     os.chmod(target, 0o600)
@@ -637,7 +648,11 @@ class UpdateRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON 解析失败"})
             return
-        updated = self.repo.update_version(version_id, changelog=body.get("changelog"))
+        raw_changelog = body.get("changelog")
+        if raw_changelog is not None and not isinstance(raw_changelog, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "changelog 必须是字符串"})
+            return
+        updated = self.repo.update_version(version_id, changelog=raw_changelog)
         if updated is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "版本不存在"})
             return

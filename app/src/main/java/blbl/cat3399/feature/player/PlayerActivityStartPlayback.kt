@@ -3,6 +3,7 @@ package blbl.cat3399.feature.player
 import android.content.Intent
 import android.net.Uri
 import android.view.View
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.api.HighEnergyCurveApi
@@ -266,7 +267,6 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     aiSummaryJob?.cancel()
     aiSummaryJob = null
     binding.danmakuView.setWebMask(null)
-    resetDisplayFrameRateIfModified()
     binding.seekProgress.clearChapters()
     binding.progressSeekOsd.clearChapters()
     binding.progressPersistentBottom.clearChapters()
@@ -535,6 +535,7 @@ internal fun PlayerActivity.startPlayback(
                 currentAid = currentAid ?: aid ?: safeAid
                 currentCid = cid
                 currentViewDurationMs = resolveCurrentVodDurationMsFromDetail(detail = detail, cid = cid)
+                updateBackgroundAudioNotificationIfActive()
                 refreshActionButtonStatesFromServer(bvid = resolvedBvid, aid = currentAid)
                 if (isCommentsPanelVisible() && !isCommentThreadVisible()) ensureCommentsLoaded()
                 AppLog.i("Player", "start bvid=$resolvedBvid cid=$cid")
@@ -1172,7 +1173,11 @@ internal fun PlayerActivity.handlePlaybackEnded(engine: BlblPlayerEngine) {
     val mode = resolvedPlaybackMode()
 
     when (mode) {
-        AppPrefs.PLAYER_PLAYBACK_MODE_NONE -> Unit
+        AppPrefs.PLAYER_PLAYBACK_MODE_NONE -> {
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                stopBackgroundAudioServiceIfNeeded()
+            }
+        }
 
         AppPrefs.PLAYER_PLAYBACK_MODE_LOOP_ONE -> {
             restartCurrentPlaybackFromBeginning(engine = engine, showControls = false, showHint = false)
@@ -1186,13 +1191,16 @@ internal fun PlayerActivity.handlePlaybackEnded(engine: BlblPlayerEngine) {
         AppPrefs.PLAYER_PLAYBACK_MODE_RECOMMEND,
         -> {
             if (autoNextCancelledByUser) {
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    stopBackgroundAudioServiceIfNeeded()
+                }
                 trace?.log("autonext:ended", "action=stay mode=$mode")
                 return
             }
 
-            // When any OSD/panels are visible, do NOT auto-next and do NOT show the hint.
-            // We only show "即将播放 ..." and start the auto-next countdown window after the UI is fully closed.
-            if (isAutoNextUiBlocked()) {
+            // When any OSD/panels are visible in foreground, defer auto-next until UI closes.
+            // In background audio mode, bypass UI-block so continuous listening does not stall.
+            if (isAutoNextUiBlocked() && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 armAutoNextAfterEnded(reason = "ended_ui_blocked")
                 pauseAutoNextAfterEnded(reason = "ended_ui_blocked")
                 trace?.log("autonext:ended", "action=defer mode=$mode reason=ui_blocked")
@@ -1216,7 +1224,11 @@ internal fun PlayerActivity.handlePlaybackEnded(engine: BlblPlayerEngine) {
             maybeStartAutoNextAfterEndedCountdown()
         }
 
-        else -> Unit
+        else -> {
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                stopBackgroundAudioServiceIfNeeded()
+            }
+        }
     }
 }
 

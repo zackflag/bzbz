@@ -70,7 +70,7 @@ object EmoteBitmapLoader {
                         scope.launch {
                             val bmp =
                                 try {
-                                    val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(normalized) }
+                                    val bytes = withContext(Dispatchers.IO) { BiliClient.getImageBytes(normalized) }
                                     withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
                                 } catch (e: CancellationException) {
                                     throw e

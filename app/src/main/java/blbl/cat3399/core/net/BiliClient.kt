@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
@@ -20,6 +21,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -47,6 +49,9 @@ object BiliClient {
     private lateinit var cdnOkHttpNoCookies: OkHttpClient
 
     lateinit var appCdnOkHttp: OkHttpClient
+        private set
+
+    lateinit var imageOkHttp: OkHttpClient
         private set
 
     data class StringResponse(
@@ -98,8 +103,12 @@ object BiliClient {
 
         apiOkHttpNoCookies = apiOkHttp.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
 
-        val mediaPool = ConnectionPool(10, 5, TimeUnit.MINUTES)
-        val mediaDispatcher = Dispatcher()
+        val mediaPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+        val mediaDispatcher =
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
 
         cdnOkHttp = baseClient.newBuilder()
             .connectionPool(mediaPool)
@@ -123,6 +132,33 @@ object BiliClient {
             .build()
 
         cdnOkHttpNoCookies = cdnOkHttp.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+
+        // Isolate image/cover/emote/shot traffic on its own Dispatcher, ConnectionPool, and disk Cache
+        // so fast TV list scrolling never starves ExoPlayer DASH media streams.
+        val imagePool = ConnectionPool(16, 5, TimeUnit.MINUTES)
+        val imageDispatcher =
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+        val imageCacheDir = File(context.applicationContext.cacheDir, "image_http_cache")
+        val imageCache = runCatching { Cache(imageCacheDir, 32L * 1024L * 1024L) }.getOrNull()
+        imageOkHttp = baseClient.newBuilder()
+            .cookieJar(CookieJar.NO_COOKIES)
+            .connectionPool(imagePool)
+            .dispatcher(imageDispatcher)
+            .apply { if (imageCache != null) cache(imageCache) }
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val ua = prefs.userAgent
+                val original = chain.request()
+                val builder = original.newBuilder()
+                if (original.header("User-Agent").isNullOrBlank()) builder.header("User-Agent", ua)
+                if (original.header("Referer").isNullOrBlank()) builder.header("Referer", "https://www.bilibili.com/")
+                chain.proceed(builder.build())
+            }
+            .build()
 
         appCdnOkHttp = baseClient.newBuilder()
             .connectionPool(mediaPool)
@@ -159,12 +195,17 @@ object BiliClient {
         wbiKeys = null
     }
 
-    private fun isCdnHost(host: String): Boolean {
+    private fun isImageCdnHost(host: String): Boolean {
         val normalized = host.lowercase(java.util.Locale.US)
         return normalized == "hdslb.com" ||
             normalized.endsWith(".hdslb.com") ||
             normalized == "biliimg.com" ||
-            normalized.endsWith(".biliimg.com") ||
+            normalized.endsWith(".biliimg.com")
+    }
+
+    private fun isCdnHost(host: String): Boolean {
+        val normalized = host.lowercase(java.util.Locale.US)
+        return isImageCdnHost(normalized) ||
             normalized == "bilivideo.com" ||
             normalized.endsWith(".bilivideo.com") ||
             normalized == "bilivideo.cn" ||
@@ -174,7 +215,13 @@ object BiliClient {
     private fun clientFor(url: String, noCookies: Boolean = false): OkHttpClient {
         val host = runCatching { url.toHttpUrl().host }.getOrNull().orEmpty()
         return if (isCdnHost(host)) {
-            if (noCookies) cdnOkHttpNoCookies else cdnOkHttp
+            if (noCookies && isImageCdnHost(host)) {
+                imageOkHttp
+            } else if (noCookies) {
+                cdnOkHttpNoCookies
+            } else {
+                cdnOkHttp
+            }
         } else {
             if (noCookies) apiOkHttpNoCookies else apiOkHttp
         }
@@ -238,6 +285,19 @@ object BiliClient {
             val bytes = withContext(Dispatchers.IO) { r.body?.bytes() ?: ByteArray(0) }
             if (!r.isSuccessful) {
                 // Only treat HTTP 304 with non-empty body as usable cache content; reject 4xx/5xx error pages.
+                if (r.code == 304 && bytes.isNotEmpty()) return bytes
+                throw IOException("HTTP ${r.code} ${r.message}")
+            }
+            return bytes
+        }
+    }
+
+    suspend fun getImageBytes(url: String): ByteArray {
+        val req = Request.Builder().url(url).get().build()
+        val res = imageOkHttp.newCall(req).await()
+        res.use { r ->
+            val bytes = withContext(Dispatchers.IO) { r.body?.bytes() ?: ByteArray(0) }
+            if (!r.isSuccessful) {
                 if (r.code == 304 && bytes.isNotEmpty()) return bytes
                 throw IOException("HTTP ${r.code} ${r.message}")
             }

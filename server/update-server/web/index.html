@@ -311,7 +311,8 @@
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
     }
 
     async function checkSession() {
@@ -478,8 +479,8 @@
             </div>
             <div class="actions">
               <a class="btn btn-ghost" href="${escapeHtml(v.apkPath)}" download>下载 APK</a>
-              <button class="btn btn-ghost" type="button" onclick="editChangelog('${escapeHtml(v.id)}')">编辑日志</button>
-              <button class="btn btn-danger" type="button" onclick="deleteVersion('${escapeHtml(v.id)}', '${escapeHtml(v.versionName)}')">删除</button>
+              <button class="btn btn-ghost" type="button" data-action="edit" data-id="${escapeHtml(v.id)}">编辑日志</button>
+              <button class="btn btn-danger" type="button" data-action="delete" data-id="${escapeHtml(v.id)}" data-version-name="${escapeHtml(v.versionName)}">删除</button>
             </div>
           </div>
           <pre class="changelog" id="cl-${escapeHtml(v.id)}">${escapeHtml(v.changelog || "暂无更新日志")}</pre>
@@ -487,7 +488,7 @@
       `).join("");
     }
 
-    window.editChangelog = async (id) => {
+    async function editChangelog(id) {
       const current = el(`cl-${id}`)?.textContent || "";
       const next = prompt("请输入新的更新日志：", current === "暂无更新日志" ? "" : current);
       if (next === null) return;
@@ -499,9 +500,9 @@
       });
       if (res.ok) await loadVersions();
       else alert("保存失败");
-    };
+    }
 
-    window.deleteVersion = async (id, versionName) => {
+    async function deleteVersion(id, versionName) {
       if (!confirm(`确定删除版本 ${versionName} 吗？对应 APK 文件也将被移除。`)) return;
       const res = await fetch(`/api/admin/versions/${encodeURIComponent(id)}`, {
         method: "DELETE",
@@ -509,7 +510,20 @@
       });
       if (res.ok) await loadVersions();
       else alert("删除失败");
-    };
+    }
+
+    el("versions-list").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-action");
+      const id = btn.getAttribute("data-id") || "";
+      if (!id) return;
+      if (action === "edit") {
+        editChangelog(id);
+      } else if (action === "delete") {
+        deleteVersion(id, btn.getAttribute("data-version-name") || "");
+      }
+    });
 
     el("btn-refresh").addEventListener("click", loadVersions);
     checkSession();

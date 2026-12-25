@@ -111,9 +111,11 @@ object AppConfigBackup {
         val configPrefsJson = config.optJSONObject(KEY_PREFS) ?: error("配置文件缺少 config.prefs 字段")
         val credentialPrefsJson = credentials?.optJSONObject(KEY_PREFS) ?: JSONObject()
         val cookiesJson = credentials?.optJSONObject(KEY_COOKIES) ?: JSONObject()
+        val accountsJson = credentials?.optJSONObject(KEY_ACCOUNTS)
         SharedPreferencesSnapshot.validate(configPrefsJson)
         if (credentials != null) {
             SharedPreferencesSnapshot.validate(credentialPrefsJson)
+            validateAccountsBackup(accountsJson)
         }
 
         return ParsedBackup(
@@ -121,7 +123,7 @@ object AppConfigBackup {
             configPrefsJson = configPrefsJson,
             credentialPrefsJson = credentialPrefsJson,
             cookiesJson = cookiesJson,
-            accountsJson = credentials?.optJSONObject(KEY_ACCOUNTS),
+            accountsJson = accountsJson,
         )
     }
 
@@ -134,6 +136,7 @@ object AppConfigBackup {
         SharedPreferencesSnapshot.validate(parsed.configPrefsJson)
         if (parsed.includesCredentials) {
             SharedPreferencesSnapshot.validate(parsed.credentialPrefsJson)
+            validateAccountsBackup(parsed.accountsJson)
         }
         prefs.replaceConfigFromSnapshotJson(parsed.configPrefsJson)
         if (parsed.includesCredentials) {
@@ -146,6 +149,17 @@ object AppConfigBackup {
                 accounts.replaceWithCurrentSessionIfPresent(appPrefs = prefs, cookies = cookies)
             }
             runCatching { BiliApi.clearAccountCaches() }
+        }
+    }
+
+    private fun validateAccountsBackup(accountsJson: JSONObject?) {
+        if (accountsJson == null) return
+        val arr = accountsJson.optJSONArray(KEY_ACCOUNTS) ?: return
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (!item.has(KEY_PREFS) || item.isNull(KEY_PREFS)) continue
+            val itemPrefs = item.optJSONObject(KEY_PREFS) ?: error("配置文件账号 prefs 字段无效")
+            SharedPreferencesSnapshot.validate(itemPrefs)
         }
     }
 

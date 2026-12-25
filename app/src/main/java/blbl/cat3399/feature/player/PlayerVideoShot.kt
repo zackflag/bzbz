@@ -58,7 +58,7 @@ internal data class VideoShot(
                     normalizedImageUrls
                         .map { imageUrl ->
                             async(Dispatchers.IO) {
-                                runCatching { BiliClient.getBytes(imageUrl) }
+                                runCatching { BiliClient.getImageBytes(imageUrl) }
                                     .onFailure { t -> AppLog.w(TAG, "download videoshot image failed: ${imageUrl.takeLast(32)}", t) }
                                     .getOrNull()
                                     ?.takeIf { it.isNotEmpty() }
@@ -87,7 +87,7 @@ internal data class VideoShot(
                                     }
                             val pvUrl = normalizeVideoShotUrl(pvData)
                             val timeBinary =
-                                runCatching { BiliClient.getBytes(pvUrl) }
+                                runCatching { BiliClient.getImageBytes(pvUrl) }
                                     .onFailure { t -> AppLog.w(TAG, "download videoshot pvdata failed", t) }
                                     .getOrNull()
                                     ?.takeIf { it.isNotEmpty() }

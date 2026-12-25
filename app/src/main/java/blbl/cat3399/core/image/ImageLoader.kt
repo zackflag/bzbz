@@ -13,6 +13,7 @@ import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,12 +29,20 @@ import java.util.WeakHashMap
 object ImageLoader {
     private const val TAG = "ImageLoader"
     private const val PLACEHOLDER_COLOR = 0xFF2A2A2A.toInt()
+    private const val BUCKET_SMALL_PX = 512
+    private const val BUCKET_MEDIUM_PX = 1024
     private const val MAX_BITMAP_DIMENSION_PX = 2048
+    private val CACHE_BUCKETS = intArrayOf(BUCKET_SMALL_PX, BUCKET_MEDIUM_PX, MAX_BITMAP_DIMENSION_PX)
 
     private class PlaceholderColorDrawable(color: Int) : ColorDrawable(color)
 
+    private class SharedFetch(
+        val deferred: Deferred<Bitmap?>,
+        var waiters: Int = 0,
+    )
+
     private val inFlight = WeakHashMap<ImageView, Job>()
-    private val inFlightByUrl = HashMap<String, Deferred<Bitmap?>>()
+    private val inFlightByUrl = HashMap<String, SharedFetch>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val cache = object : LruCache<String, Bitmap>(maxCacheBytes()) {
@@ -73,27 +82,26 @@ object ImageLoader {
         val maxDimPx = if (preferFullResolution) MAX_BITMAP_DIMENSION_PX else resolveTargetMaxDimPx(view)
         val cacheKey = cacheKeyFor(normalized, maxDimPx)
         val normalizedFallback = normalizeImageUrl(fallbackUrl)?.takeIf { it != normalized }
-        val fallbackCacheKey = normalizedFallback?.let { cacheKeyFor(it, maxDimPx) }
 
         val lastKey = view.getTag(R.id.tag_image_loader_url) as? String
-        if (lastKey == cacheKey) {
-            // If we already have a non-placeholder image for the same URL & size, keep it to prevent
-            // flicker on rebind (e.g. switching tabs triggers notifyItemRangeChanged).
+        if (isSameUrlWithAtLeastBucket(lastKey = lastKey, normalizedUrl = normalized, requiredBucket = maxDimPx)) {
+            // If we already display or are loading the same URL at an equal or higher resolution bucket
+            // (e.g. pre-layout 1024 -> post-layout 512), keep it to prevent flicker and duplicate fetches.
             val drawable = view.drawable
             if (drawable != null && drawable !is PlaceholderColorDrawable) {
                 inFlight.remove(view)?.cancel()
                 onResult?.invoke(true)
                 return
             }
-            // If the same URL is already loading, keep the current placeholder.
             val inFlightJob = inFlight[view]
             if (inFlightJob != null && inFlightJob.isActive) return
+            view.setTag(R.id.tag_image_loader_url, cacheKey)
         } else {
             view.setTag(R.id.tag_image_loader_url, cacheKey)
             inFlight.remove(view)?.cancel()
         }
 
-        val cached = cache.get(cacheKey) ?: fallbackCacheKey?.let { cache.get(it) }
+        val cached = lookupCachedAtLeast(normalized, maxDimPx) ?: normalizedFallback?.let { lookupCachedAtLeast(it, maxDimPx) }
         if (cached != null && !cached.isRecycled) {
             view.setImageBitmap(cached)
             onResult?.invoke(true)
@@ -146,53 +154,93 @@ object ImageLoader {
         maxDimPx: Int,
         cacheKey: String,
     ): Bitmap? {
-        val existing = inFlightByUrl[cacheKey]
-        if (existing != null && existing.isActive) {
-            return existing.await()
-        }
-        lateinit var deferred: Deferred<Bitmap?>
-        deferred = scope.async {
-            try {
-                val candidates = listOfNotNull(primaryUrl, fallbackUrl)
-                var lastError: Throwable? = null
-                for ((idx, candidateUrl) in candidates.withIndex()) {
-                    val maxAttempts = if (idx == 0 && fallbackUrl == null) 2 else 1
-                    for (attempt in 1..maxAttempts) {
+        val existing = inFlightByUrl[cacheKey]?.takeIf { it.deferred.isActive }
+        val entry =
+            if (existing != null) {
+                existing
+            } else {
+                lateinit var shared: SharedFetch
+                val deferred =
+                    scope.async(start = CoroutineStart.LAZY) {
                         try {
-                            val bytes = withContext(Dispatchers.IO) { BiliClient.getBytes(candidateUrl, noCookies = true) }
-                            val bmp = withContext(Dispatchers.Default) { decodeSampledBitmap(bytes, maxDimPx) }
-                            if (bmp != null && !bmp.isRecycled) {
-                                return@async bmp
+                            val candidates = listOfNotNull(primaryUrl, fallbackUrl)
+                            var lastError: Throwable? = null
+                            for ((idx, candidateUrl) in candidates.withIndex()) {
+                                val maxAttempts = if (idx == 0 && fallbackUrl == null) 2 else 1
+                                for (attempt in 1..maxAttempts) {
+                                    try {
+                                        val bytes = withContext(Dispatchers.IO) { BiliClient.getImageBytes(candidateUrl) }
+                                        val bmp = withContext(Dispatchers.Default) { decodeSampledBitmap(bytes, maxDimPx) }
+                                        if (bmp != null && !bmp.isRecycled) {
+                                            return@async bmp
+                                        }
+                                        lastError = IOException("decode returned null url=$candidateUrl bytes=${bytes.size}")
+                                        break
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (t: Throwable) {
+                                        lastError = t
+                                        if (attempt >= maxAttempts || t !is IOException) {
+                                            break
+                                        }
+                                    }
+                                }
                             }
-                            lastError = IOException("decode returned null url=$candidateUrl bytes=${bytes.size}")
-                            break
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (t: Throwable) {
-                            lastError = t
-                            if (attempt >= maxAttempts || t !is IOException) {
-                                break
+                            if (lastError != null) throw lastError
+                            null
+                        } finally {
+                            if (inFlightByUrl[cacheKey] === shared) {
+                                inFlightByUrl.remove(cacheKey)
                             }
                         }
                     }
-                }
-                if (lastError != null) throw lastError
-                null
-            } finally {
-                if (inFlightByUrl[cacheKey] === deferred) {
+                shared = SharedFetch(deferred = deferred)
+                inFlightByUrl[cacheKey] = shared
+                shared
+            }
+
+        entry.waiters++
+        return try {
+            entry.deferred.await()
+        } finally {
+            entry.waiters--
+            if (entry.waiters <= 0) {
+                if (inFlightByUrl[cacheKey] === entry) {
                     inFlightByUrl.remove(cacheKey)
+                }
+                if (entry.deferred.isActive) {
+                    entry.deferred.cancel()
                 }
             }
         }
-        inFlightByUrl[cacheKey] = deferred
-        return deferred.await()
     }
 
+    private fun lookupCachedAtLeast(
+        normalizedUrl: String,
+        requestedBucket: Int,
+    ): Bitmap? {
+        for (bucket in CACHE_BUCKETS) {
+            if (bucket < requestedBucket) continue
+            val hit = cache.get(cacheKeyFor(normalizedUrl, bucket))
+            if (hit != null && !hit.isRecycled) return hit
+        }
+        return null
+    }
+
+    internal fun quantizeTargetDimPx(rawDimPx: Int): Int =
+        when {
+            rawDimPx <= 0 -> BUCKET_MEDIUM_PX
+            rawDimPx <= BUCKET_SMALL_PX -> BUCKET_SMALL_PX
+            rawDimPx <= BUCKET_MEDIUM_PX -> BUCKET_MEDIUM_PX
+            else -> MAX_BITMAP_DIMENSION_PX
+        }
+
     private fun resolveTargetMaxDimPx(view: ImageView): Int {
-        val w = view.width
-        val h = view.height
-        val viewMax = maxOf(w, h)
-        return if (viewMax > 0) viewMax.coerceAtMost(MAX_BITMAP_DIMENSION_PX) else MAX_BITMAP_DIMENSION_PX
+        val measuredMax = maxOf(view.width, view.height)
+        if (measuredMax > 0) return quantizeTargetDimPx(measuredMax)
+        val lp = view.layoutParams
+        val lpMax = maxOf(lp?.width ?: 0, lp?.height ?: 0)
+        return quantizeTargetDimPx(lpMax)
     }
 
     internal fun decodeSampledBitmap(bytes: ByteArray, maxDimPx: Int = MAX_BITMAP_DIMENSION_PX): Bitmap? {
@@ -234,6 +282,19 @@ object ImageLoader {
     }
 
     internal fun cacheKeyFor(normalizedUrl: String, maxDimPx: Int): String = "$normalizedUrl#$maxDimPx"
+
+    internal fun isSameUrlWithAtLeastBucket(
+        lastKey: String?,
+        normalizedUrl: String,
+        requiredBucket: Int,
+    ): Boolean {
+        if (lastKey.isNullOrEmpty()) return false
+        val sep = lastKey.lastIndexOf('#')
+        if (sep <= 0) return false
+        if (lastKey.substring(0, sep) != normalizedUrl) return false
+        val existingBucket = lastKey.substring(sep + 1).toIntOrNull() ?: return false
+        return existingBucket >= requiredBucket
+    }
 
     internal fun normalizeImageUrl(url: String?): String? {
         val raw = url?.trim().takeIf { !it.isNullOrBlank() } ?: return null
